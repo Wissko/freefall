@@ -121,9 +121,12 @@ to `freefall-windows.exe` (the MSI does not ship it yet), and run it. Then:
    code 3; close that one first. If another program holds the port, it names
    the port and exits with code 1.
 2. It asks for Drive consent in a window of its own: Allow Drive or Cancel.
-   Only a real mouse click on Allow counts: the agent's own input is tagged
-   and refused, and nothing counts in the window's first half second. Cancel,
-   Esc or the window's X quits, and the brain stops with the app.
+   The consent names no single agent: any AI agent that uses Freefall's MCP
+   tools, with the model provider it uses. Only a real mouse click on Allow
+   counts: the agent's own input is tagged and refused, a message posted or
+   sent to the window answers nothing, and nothing counts in the window's
+   first half second. Cancel, Esc or the window's X quits, and the brain
+   stops with the app.
 3. It opens one Drive session, full screen on display 1. Before the first
    frame it asks, in a window like the consent window, who may receive the
    screen when that set of recipients is new (kept in
@@ -147,18 +150,27 @@ start it again.
 
 Confirmations: when the brain asks before a risky step (pressing Return, or
 typing text with spaces when nothing reports the focused field, for example),
-a small window at the bottom right says what the agent wants to do, with
-Allow and Deny. Only your mouse click answers (Enter and Space do nothing),
-and no answer before the countdown ends (60 s at most) is a no. While a
-question is on screen nothing is posted. Keys the agent holds stay down, so
-the step you approve runs as the window describes it (`press delete (held:
-shift)` stays Shift+Delete), and moving the mouse to answer is no takeover.
-A mouse button the agent holds (a drag) is let go before the question, and
-that step is denied, since it can no longer run as described.
+a small window at the top centre of the screen, just below the pill, says
+what the agent wants to do, with Allow and Deny, and Windows beeps once. A
+long step keeps its start and its end, with a visible "..." where its middle
+is cut. Only your mouse click answers (Enter and Space do nothing), and no
+answer before the countdown ends (59 s at most, a second before the brain
+stops waiting) is a no. While a question is on screen nothing is posted.
+Keys the agent holds stay down, so the step you approve runs as the window
+describes it (`press delete (held: shift)` stays Shift+Delete), and moving
+the mouse to answer, or away right after, is no takeover. A mouse button
+the agent holds (a drag) is let go before the question, and that step is
+denied, since it can no longer run as described.
 
 Freefall's own windows are left out of the frames (Windows 10 2004 or later;
 the status line says when Windows refuses), the agent's points and keys are
-refused on them, and Private mode never binds Freefall itself.
+refused on them, and Private mode never binds Freefall itself. Left out of
+the frames also means left out of screen sharing and remote desktop tools
+(AnyDesk, TeamViewer, Teams, Zoom): the consent, the pill and the
+confirmations do not show there. To show them there, set
+`FREEFALL_SHOW_WINDOWS_IN_CAPTURE=1` before you start the app. The agent may
+then see them in its frames too (the status line says so), but its input
+still cannot answer them.
 
 `--check` prints a plain report and starts, captures and shows nothing: the
 program's path, whether the bundled brain is there, and what holds the brain

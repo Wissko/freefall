@@ -4,9 +4,10 @@
 //! stops everything; other user input while the agent works takes over.
 //!
 //! Losing the hooks is latched ([`hooks_lost`]): from then on every
-//! [`Monitor::drain`] reports Esc twice, so a session that was resumed by
-//! mistake stops again at its next poll, and typing stops at once
-//! ([`user_input_count`]). The persistent app refuses Resume meanwhile.
+//! [`Monitor::drain`] reports the loss ([`hooks::hooks_lost`]). The session
+//! stops on it as on Esc twice, but for good and with its own reason: it
+//! refuses Resume (`Client::resume_input`), and so does the persistent app.
+//! Typing stops at once ([`user_input_count`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -69,8 +70,8 @@ fn lost_at_end(end: Pumped, quit_asked: bool) -> bool {
 }
 
 /// What [`Monitor::drain`] returns: the user's events and, on every call
-/// while the hooks are lost, Esc twice, so the session stops again after
-/// any Resume rather than once.
+/// while the hooks are lost, the loss ([`hooks::hooks_lost`]), so the
+/// session stays stopped rather than stopping once.
 fn with_loss(mut events: Vec<UserEvent>, lost: bool, t: f64) -> Vec<UserEvent> {
     if lost {
         events.extend(hooks::hooks_lost(t));
@@ -181,8 +182,8 @@ impl Monitor {
     }
 
     /// Everything the user did since the last call. While the hooks are
-    /// lost, Esc twice can no longer be seen: it is reported as pressed on
-    /// every call (fail-safe), not once.
+    /// lost, Esc twice can no longer be seen: the loss is reported on every
+    /// call (fail-safe), not once.
     pub fn drain(&self) -> Vec<UserEvent> {
         with_loss(self.rx.try_iter().collect(), hooks_lost(), now())
     }
@@ -226,8 +227,10 @@ mod tests {
 
     #[test]
     fn lost_hooks_stop_the_session_again_after_every_resume() {
-        // The session's arbiter, fed what drain returns; reset is what the
-        // session's Resume does (Client::resume_input).
+        // The session's arbiter, fed what drain returns; reset is what a
+        // Resume would do, which the session refuses anyway once it heard
+        // the loss (Client::resume_input).
+        assert_eq!(with_loss(Vec::new(), true, 1.0), [UserEvent::monitor_lost(1.0)]);
         let mut arbiter = InputArbiter::new();
         for poll in 0..3 {
             let t = 10.0 + f64::from(poll) * 0.1;

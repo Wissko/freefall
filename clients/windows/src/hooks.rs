@@ -46,15 +46,13 @@ pub fn pumped(get_message: i32) -> Pumped {
     }
 }
 
-/// When the hook thread dies, Esc twice can no longer be seen: the session
-/// stops as if the user pressed it (fail-safe), and the run ends.
-pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
-    let esc = |t| UserEvent {
-        kind: UserEventKind::KeyDown { escape: true },
-        tag: 0,
-        t,
-    };
-    [esc(t), esc(t + 0.01)]
+/// When the hook thread dies, Esc twice can no longer be seen: the monitor
+/// reports itself lost ([`UserEvent::monitor_lost`]) on every poll from
+/// then on. The session stops as Esc twice stops it (fail-safe), for good:
+/// the one-shot client's run ends, and the app's session refuses to resume
+/// until Freefall starts again.
+pub fn hooks_lost(t: f64) -> [UserEvent; 1] {
+    [UserEvent::monitor_lost(t)]
 }
 
 /// Input that stops a typed line in drive mode: a key or button press or a
@@ -128,6 +126,11 @@ mod tests {
         let mut a = InputArbiter::new();
         let d: Vec<Decision> = hooks_lost(5.0).into_iter().map(|e| a.observe(e, false)).collect();
         assert_eq!(d.last(), Some(&Decision::KillAll), "losing the hooks stops the session");
+        assert_eq!(
+            hooks_lost(5.0),
+            [UserEvent::monitor_lost(5.0)],
+            "a lost monitor, which no Resume lifts, not an Esc twice the user never pressed"
+        );
     }
 
     #[test]

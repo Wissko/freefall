@@ -46,7 +46,7 @@ use freefall_client_core::AppEvent;
 use freefall_client_core::consent;
 use freefall_client_core::owner::{self, Listener};
 use freefall_client_core::protocol::DEFAULT_BRAIN_URL;
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{UserEvent, UserEventKind};
 use freefall_client_core::transport;
 
 use crate::brain;
@@ -637,7 +637,7 @@ pub const HOOKS_LOST_FATAL: &str =
     "Freefall can no longer see Esc twice, so Drive stays stopped. Quit Freefall and start it again.";
 
 /// A session event as the app logs and shows it: while the input hooks are
-/// lost, a stop is theirs (the monitor reports Esc twice on every poll).
+/// lost, a stop is theirs (the monitor reports the loss on every poll).
 pub fn shown_event(e: AppEvent, hooks_lost: bool) -> AppEvent {
     match e {
         AppEvent::Stopped { .. } if hooks_lost => AppEvent::Stopped {
@@ -648,13 +648,18 @@ pub fn shown_event(e: AppEvent, hooks_lost: bool) -> AppEvent {
 }
 
 /// What the app passes on from the input monitor to the session. While
-/// the input hooks are lost, the monitor reports Esc twice on every poll
-/// (`win::monitor`): passed on while the session runs, so it stops (again
-/// after any Resume), and held back once it is stopped, where it would only
-/// stop it again and the brain would hear a stop ten times a second.
+/// the input hooks are lost, the monitor reports the loss on every poll
+/// (`win::monitor`, a `UserEventKind::MonitorLost`). That report always
+/// goes on: the session stops for good on the first one and refuses Resume
+/// itself, also when it was stopped already, and once told it takes the
+/// next ones as no news, so the brain hears one stop, not ten a second.
+/// Anything else the monitor still had is held back once it is stopped.
 /// `stopped`: the session's last word was Stopped, not Resumed.
-pub fn passed_on(events: Vec<UserEvent>, hooks_lost: bool, stopped: bool) -> Vec<UserEvent> {
-    if hooks_lost && stopped { Vec::new() } else { events }
+pub fn passed_on(mut events: Vec<UserEvent>, hooks_lost: bool, stopped: bool) -> Vec<UserEvent> {
+    if hooks_lost && stopped {
+        events.retain(|e| e.kind == UserEventKind::MonitorLost);
+    }
+    events
 }
 
 /// Tells the windows once that the input hooks are lost.
@@ -698,7 +703,7 @@ mod drive {
     use freefall_client_core::protocol::{Mode, SessionCreated};
     use freefall_client_core::runner::ANOTHER_FREEFALL_EXIT;
     use freefall_client_core::session::CONFIRM_WAIT_MAX_S;
-    use freefall_client_core::transport::WsTransport;
+    use freefall_client_core::transport::{WRITE_TIMEOUT, WsTransport};
     use freefall_client_core::{AppEvent, Client, ClientConfig, PendingConfirm};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM};
     use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId, ReleaseMutex};
@@ -725,8 +730,11 @@ mod drive {
     const POLL_MS: u64 = 100;
     /// How long the brain may take to answer `session.create`.
     const CONNECT_WAIT: Duration = Duration::from_secs(5);
-    /// How long the app waits for a thread to end once the windows are gone.
-    const JOIN_WAIT: Duration = Duration::from_secs(5);
+    /// How long the app waits for a thread to end once the windows are gone:
+    /// longer than a write to a brain that stopped reading can block
+    /// (`WRITE_TIMEOUT`), so the session thread still lets go of what the
+    /// agent holds before the app exits.
+    const JOIN_WAIT: Duration = WRITE_TIMEOUT.saturating_add(Duration::from_secs(3));
 
     const CONNECTING: &str = "Connecting to Freefall's brain.";
     const READY: &str = "Ready: the agent using Freefall's MCP tools can see your main screen and use the mouse \
@@ -1066,8 +1074,8 @@ mod drive {
         let seen_stopped = stopped.clone();
         client.set_user_monitor(Box::new(move || {
             let lost = monitor::hooks_lost();
-            // The hooks are gone: the monitor reports Esc twice on every
-            // poll from now on, and the windows say why once.
+            // The hooks are gone: the monitor reports the loss on every poll
+            // from now on, and the windows say why once.
             if let Some(message) = notice.check(lost) {
                 lost_log.line("input hooks lost: Esc twice can no longer be seen, Drive stays stopped");
                 let _ = lost_updates.send(UiUpdate::Fatal(message.into()));
@@ -1439,6 +1447,18 @@ mod drive {
         }
 
         #[test]
+        fn the_app_waits_for_the_session_longer_than_a_write_can_block() {
+            // A brain that stops reading blocks a write for WRITE_TIMEOUT at
+            // most. The session then ends and lets go of what the agent
+            // holds, and the app must still be waiting for it.
+            let margin = JOIN_WAIT.checked_sub(WRITE_TIMEOUT).unwrap_or_default();
+            assert!(
+                margin >= Duration::from_secs(3),
+                "JOIN_WAIT {JOIN_WAIT:?}, WRITE_TIMEOUT {WRITE_TIMEOUT:?}"
+            );
+        }
+
+        #[test]
         fn the_windows_show_what_the_session_says() {
             let label = AppEvent::Label("Working".into());
             assert_eq!(ui_update(label), UiUpdate::Label("Working".into()));
@@ -1636,7 +1656,7 @@ mod drive {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use freefall_client_core::PendingConfirm;
@@ -1990,41 +2010,134 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lost_hooks_stop_a_running_session_without_flooding_a_stopped_one() {
-        // The session as the core runs it: Esc twice stops it, Resume (the
-        // arbiter's kill switch reset) lifts the stop. The monitor reports
-        // Esc twice on every poll once the hooks are lost.
-        use freefall_client_core::safety::{Decision, InputArbiter};
-        let mut arbiter = InputArbiter::new();
-        let mut stopped = false;
-        let mut stops = 0;
-        let mut polls_passed = 0;
-        let mut poll = |t: f64, stopped: &mut bool, arbiter: &mut InputArbiter| {
-            let events = passed_on(crate::hooks::hooks_lost(t).to_vec(), true, *stopped);
-            if !events.is_empty() {
-                polls_passed += 1;
+    /// A Drive session on the core's fake backends, and its brain's end.
+    fn fake_drive_session() -> (
+        freefall_client_core::Client<transport::MemTransport>,
+        transport::MemTransport,
+    ) {
+        use freefall_client_core::transport::Transport;
+        let (client_end, mut brain) = transport::mem_pair();
+        let (backends, _) = freefall_client_core::fakes::backends(None);
+        let mut cfg = freefall_client_core::ClientConfig::new("freefall-test/0.1");
+        cfg.mode = freefall_client_core::protocol::Mode::Drive;
+        cfg.drive_consent = true;
+        let created = concat!(
+            r#"{"type":"session.created","id":"evt_b","session":"s_1","ts":1.0,"#,
+            r#""data":{"session":"s_1","brain":"freefall/0.2"}}"#
+        );
+        brain.send_text(created.into()).unwrap();
+        let mut c = freefall_client_core::Client::new(cfg, client_end, backends);
+        c.start(Duration::from_secs(1)).unwrap();
+        (c, brain)
+    }
+
+    /// How many `kind` messages the brain got since the last call.
+    fn heard(brain: &mut transport::MemTransport, kind: &str) -> usize {
+        use freefall_client_core::transport::{Incoming, Transport};
+        let wanted = format!("\"type\":\"{kind}\"");
+        let mut n = 0;
+        loop {
+            match brain.recv(Duration::from_millis(1)).unwrap() {
+                Some(Incoming::Text(t)) if t.contains(&wanted) => n += 1,
+                Some(Incoming::Closed) | None => return n,
+                Some(_) => {}
             }
-            for e in events {
-                if arbiter.observe(e, false) == Decision::KillAll && !*stopped {
-                    *stopped = true;
-                    stops += 1;
+        }
+    }
+
+    #[test]
+    fn lost_hooks_stop_the_session_for_good_and_the_brain_hears_it_once() {
+        use freefall_client_core::safety::Decision;
+        use freefall_client_core::session::reasons;
+        // The app's wiring (`drive::session`): what the monitor reports goes
+        // through `passed_on`, with the session's stop as its events tell it.
+        // These hooks are lost from the first poll on.
+        let (mut c, mut brain) = fake_drive_session();
+        let stopped = Rc::new(Cell::new(false));
+        let seen = stopped.clone();
+        c.set_user_monitor(Box::new(move || {
+            passed_on(crate::hooks::hooks_lost(1.0).to_vec(), true, seen.get())
+        }));
+        let events = |c: &mut freefall_client_core::Client<transport::MemTransport>| {
+            let events = c.take_app_events();
+            for e in &events {
+                match e {
+                    AppEvent::Stopped { .. } => stopped.set(true),
+                    AppEvent::Resumed => stopped.set(false),
+                    _ => {}
                 }
             }
+            events
         };
-        for i in 0..10 {
-            poll(f64::from(i) * 0.1, &mut stopped, &mut arbiter);
+        let lost = AppEvent::Stopped {
+            reason: reasons::MONITOR_LOST.into(),
+        };
+        let _ = events(&mut c);
+        let _ = heard(&mut brain, "computer.input.nack");
+        // A running session stops at the first poll, with the loss's reason.
+        assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+        assert_eq!(events(&mut c), std::slice::from_ref(&lost));
+        assert_eq!(heard(&mut brain, "computer.input.nack"), 1);
+        assert_eq!(
+            shown_event(lost.clone(), true),
+            AppEvent::Stopped {
+                reason: HOOKS_LOST.into()
+            }
+        );
+        // Then no news: the brain does not hear a stop ten times a second.
+        for _ in 0..10 {
+            assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
         }
-        assert!(stopped, "the first poll stops a running session");
-        // A Resume that got through: stopped again at the next poll.
-        arbiter.kill.reset();
-        stopped = false;
-        poll(5.0, &mut stopped, &mut arbiter);
-        assert!(stopped, "stopped again after a Resume");
-        assert_eq!((stops, polls_passed), (2, 2), "nothing more while it stays stopped");
+        assert!(events(&mut c).is_empty());
+        assert_eq!(heard(&mut brain, "computer.input.nack"), 0);
+        // A Resume that got past the app is refused by the session itself.
+        assert!(!c.resume_input());
+        assert_eq!(events(&mut c), [lost]);
+        assert!(c.stopped() && c.input_monitor_lost());
+    }
+
+    #[test]
+    fn hooks_lost_after_a_stop_still_keep_resume_from_lifting_it() {
+        use freefall_client_core::safety::Decision;
+        use freefall_client_core::session::reasons;
+        // The user stopped Drive (Stop, or Esc twice) before the hooks went.
+        // The loss still reaches the session, which then refuses Resume
+        // itself, and the windows hear that Resume no longer works.
+        let (mut c, _brain) = fake_drive_session();
+        let lost = Rc::new(Cell::new(false));
+        let hooks = lost.clone();
+        c.set_user_monitor(Box::new(move || {
+            let reports = if hooks.get() {
+                crate::hooks::hooks_lost(2.0).to_vec()
+            } else {
+                Vec::new()
+            };
+            // The session's last word was Stopped.
+            passed_on(reports, hooks.get(), true)
+        }));
+        c.stop_by_user().unwrap();
+        let _ = c.take_app_events();
+        lost.set(true);
+        assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+        assert_eq!(
+            c.take_app_events(),
+            [AppEvent::Stopped {
+                reason: reasons::MONITOR_LOST.into()
+            }]
+        );
+        assert!(!c.resume_input(), "the session itself refuses Resume");
+        assert!(c.stopped());
+        // Once stopped, what the monitor still had is held back; the loss is not.
+        let click = UserEvent {
+            kind: UserEventKind::MouseDown,
+            tag: 0,
+            t: 1.0,
+        };
+        let report = UserEvent::monitor_lost(1.0);
+        assert_eq!(passed_on(vec![click, report], true, true), [report]);
+        assert_eq!(passed_on(vec![click, report], true, false), [click, report]);
         // Hooks that work: everything goes through, stopped or not.
-        let esc = crate::hooks::hooks_lost(9.0).to_vec();
-        assert_eq!(passed_on(esc.clone(), false, true), esc);
+        assert_eq!(passed_on(vec![click], false, true), [click]);
     }
 
     #[test]

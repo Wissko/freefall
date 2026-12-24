@@ -12,10 +12,13 @@ Only connect clients you trust. They share the screen and controls.
 Only a person can click **Allow Drive** in the consent window. Review who
 receives the screen when asked. Drive sees and can act anywhere on the
 primary screen. Freefall hides its own windows from frames and refuses
-agent input on them. Check the status line if Windows cannot hide them.
+agent input on them. The status line says when they are not hidden: Windows
+cannot hide them, or the user set `FREEFALL_SHOW_WINDOWS_IN_CAPTURE=1` to
+see them over screen sharing or remote desktop.
 
-A small Freefall window asks you to **Allow** or **Deny** individual steps.
-Click to answer. After 60 seconds without an answer the step is denied.
+A small Freefall window at the top centre of the screen asks you, with a
+beep, to **Allow** or **Deny** individual steps. Click to answer. Without an
+answer within its countdown (59 seconds at most) the step is denied.
 Press Esc twice or click **Stop** to stop input and frames, release held
 keys and buttons and deny pending confirmations. Only you can click
 **Resume**. If an administrator window has focus, click a normal window
@@ -29,6 +32,12 @@ In JSON and TOML, replace `%LOCALAPPDATA%` with the value printed by
 `echo %LOCALAPPDATA%` in Command Prompt. Clients may leave the placeholder
 unexpanded. Keep backslashes doubled in JSON. Merge the entry into any
 existing server list.
+
+The app can print these entries for you, with your install's path filled
+in and escaped: `freefall-app --mcp-config json` (or `claude`, or `codex`)
+from the install's `bin` folder. It is a windowed program, so send its
+output to a file, for example
+`cmd /c "freefall-app --mcp-config json > freefall.json"`.
 
 ### Claude Code, Claude Desktop, Bionic and Cursor
 
@@ -151,11 +160,17 @@ is using. Call `freefall_stop` to cancel the task and pending commands.
 - `mode unavailable on this client` usually means the app is not running.
   The MCP server alone has only a dry-run fallback. Start `freefall-app`,
   allow Drive and observe again.
-- `another Freefall brain is already running` means the app cannot start
-  its own brain. Close the Start menu's **Freefall brain** window or quit
-  the other copy of the app, then start the app again.
+- `Another Freefall brain is already running` means the app cannot start
+  its own brain: the Start menu's **Freefall brain** window is open, or
+  another Freefall brain holds the port. Close it, then start the app
+  again. Starting the app while it already runs only brings its status
+  window back.
+- `Freefall can no longer see Esc twice` means Windows dropped Freefall's
+  input hooks. Drive stays stopped and Resume does nothing: quit Freefall
+  and start it again.
 - `(denied: ... (not confirmed))` means the step was not approved. If no
-  one clicked **Allow** within 60 seconds, the request expired.
+  one clicked **Allow** within the countdown (59 seconds at most), the
+  request expired.
 
 Check the latest entries in `~/.freefall/app.log` (UTC) from PowerShell.
 
