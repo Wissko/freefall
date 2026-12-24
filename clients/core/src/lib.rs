@@ -2,10 +2,11 @@
 //!
 //! Everything here is OS-neutral and runs on any machine: the wire protocol,
 //! the session, the command grammar and event planning, the safety and
-//! privacy rules, and fake OS backends. The `freefall-windows` and
-//! `freefall-linux` crates add the real capture, accessibility and input
-//! backends behind the traits in [`backend`].
+//! privacy rules, the persistent app's session loop ([`app`]), and fake OS
+//! backends. The `freefall-windows` and `freefall-linux` crates add the real
+//! capture, accessibility and input backends behind the traits in [`backend`].
 
+pub mod app;
 pub mod backend;
 pub mod consent;
 pub mod disclosure;
@@ -21,4 +22,4 @@ pub mod safety;
 pub mod session;
 pub mod transport;
 
-pub use session::{Client, ClientConfig};
+pub use session::{AppEvent, Client, ClientConfig, PendingConfirm};

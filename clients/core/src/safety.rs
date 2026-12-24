@@ -134,12 +134,24 @@ pub enum ConfirmPolicy {
     Approve,
 }
 
-/// May a command with `cmd_mode` run in a session in `session_mode`?
-/// Err is the `bad_command` reason sent back.
-pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: bool, bound: bool) -> Result<(), String> {
+/// May a command with `cmd_mode` run in a session in `session_mode`, and in
+/// which mode? Ok is the mode it runs in: the session's, or dry-run for a
+/// dry-run line in an acting session (Drive or Background), which is planned
+/// and posts nothing, as the Swift client simulates it. The brain can then
+/// switch such a session to dry-run (MCP `set_mode`). Every other mismatch is
+/// refused. Err is the `bad_command` reason sent back.
+pub fn check_mode(
+    session_mode: Mode,
+    cmd_mode: Option<Mode>,
+    drive_consent: bool,
+    bound: bool,
+) -> Result<Mode, String> {
     if let Some(m) = cmd_mode
         && m != session_mode
     {
+        if m == Mode::DryRun && matches!(session_mode, Mode::Drive | Mode::Background) {
+            return Ok(Mode::DryRun);
+        }
         return Err(format!(
             "bad_command: mode {} in a {} session",
             m.as_str(),
@@ -147,14 +159,14 @@ pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: boo
         ));
     }
     match session_mode {
-        Mode::DryRun => Ok(()),
+        Mode::DryRun => Ok(Mode::DryRun),
         // Defense in depth: the brain never sends acting lines in guide, and
         // the client refuses them anyway (like the Swift Executor).
         Mode::Guide => Err("bad_command: guide mode never acts".into()),
         Mode::Background if !bound => Err("no_target_app".into()),
-        Mode::Background => Ok(()),
+        Mode::Background => Ok(Mode::Background),
         Mode::Drive if !drive_consent => Err("bad_command: drive needs consent".into()),
-        Mode::Drive => Ok(()),
+        Mode::Drive => Ok(Mode::Drive),
     }
 }
 
@@ -226,5 +238,40 @@ mod tests {
         );
         assert!(check_mode(Mode::Guide, Some(Mode::Guide), true, true).is_err());
         assert_eq!(ConfirmPolicy::default(), ConfirmPolicy::Deny);
+    }
+
+    #[test]
+    fn a_dry_run_line_in_an_acting_session_is_planned_and_other_mismatches_refused() {
+        // Ok names the mode the line runs in.
+        assert_eq!(check_mode(Mode::Drive, None, true, false), Ok(Mode::Drive));
+        assert_eq!(
+            check_mode(Mode::Background, Some(Mode::Background), false, true),
+            Ok(Mode::Background)
+        );
+        assert_eq!(
+            check_mode(Mode::DryRun, Some(Mode::DryRun), false, false),
+            Ok(Mode::DryRun)
+        );
+        // The brain switched an acting session to dry-run: planned, nothing
+        // posted, so neither consent nor a target is needed.
+        assert_eq!(
+            check_mode(Mode::Drive, Some(Mode::DryRun), false, false),
+            Ok(Mode::DryRun)
+        );
+        assert_eq!(
+            check_mode(Mode::Background, Some(Mode::DryRun), false, false),
+            Ok(Mode::DryRun)
+        );
+        // Every other mismatch is still refused; guide never even plans a line.
+        assert_eq!(
+            check_mode(Mode::Guide, Some(Mode::DryRun), true, true),
+            Err("bad_command: mode dry-run in a guide session".into())
+        );
+        assert_eq!(
+            check_mode(Mode::Drive, Some(Mode::Background), true, true),
+            Err("bad_command: mode background in a drive session".into())
+        );
+        assert!(check_mode(Mode::Background, Some(Mode::Drive), true, true).is_err());
+        assert!(check_mode(Mode::DryRun, Some(Mode::Background), true, true).is_err());
     }
 }

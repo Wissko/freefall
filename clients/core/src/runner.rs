@@ -12,6 +12,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::app;
 use crate::backend::Backends;
 use crate::consent;
 use crate::disclosure;
@@ -20,7 +21,7 @@ use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
-use crate::transport::{Transport, WsTransport};
+use crate::transport::Transport;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -233,10 +234,8 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
-    let mut c = Client::new(cfg, t, backends);
-    c.set_user_monitor(hooks.user_events);
-    let created = c.start(Duration::from_secs(5))?;
+    // The app connects the same way; here the monitor is in place before the start.
+    let (mut c, created) = app::connect(&a.brain, cfg, backends, Some(hooks.user_events), Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());
