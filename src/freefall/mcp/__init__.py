@@ -134,7 +134,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
+        """Return the latest JPEG, frame sequence, mode, label and task states.
+        Use pixel coordinates from the newest frame. Windows Drive frames can lag
+        by 1 to 2.5 s. After opening a menu, dialog or page, wait and observe again.
+        Check the sequence and the screen before clicking again."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -149,8 +152,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         provider: str | None = None,
         decider: str | None = None,
     ) -> dict:
-        """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        """Start a task in the requested mode or the app's current mode (dry-run
+        without the app). Drive needs the user's consent in the app. Leave any
+        confirmations to the user. Poll freefall_task_status with id=task_id.
+        Let the task finish before sending your own freefall_act commands."""
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
@@ -172,7 +177,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+        r"""Run command lines in order through safety. Use pixels of the newest frame.
+        Make one screen change per call. End with "wait 1500" to "wait 2500",
+        then freefall_observe before the next click. In Drive, click the field
+        just before type in the same call. In full-screen Drive, text with spaces,
+        Return and Space need user confirmation. In quotes, \t and \n become Tab
+        and newline. Use / or double backslashes in paths."""
         return await bridge.call("act", lines=lines)
 
     @m.tool()
@@ -195,12 +205,16 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_stop() -> dict:
-        """Cancel the current task and pending commands. A fresh frame is required to resume."""
+        """Cancel the current task and pending commands. Observe a fresh frame
+        before acting again. In Windows Drive, Paused after mouse movement means
+        the user took over. Never act on a window the user is using."""
         return await bridge.call("stop")
 
     @m.tool()
     async def freefall_set_mode(mode: Mode) -> dict:
-        """Select a supported input mode while idle. Only the app can grant drive consent."""
+        """Select a supported input mode while idle. Only the user can allow Drive
+        in the app. Windows Drive can act anywhere on the primary screen.
+        Call freefall_observe to check the mode and get current coordinates."""
         return await bridge.call("set_mode", mode=mode)
 
     return m

@@ -95,6 +95,10 @@ and the others) use your real mouse and keyboard, with you in charge. The MCP
 servers need no change: they find its brain on the port they already watch
 (`~/.freefall/control-8765.json` for 8765).
 
+**Use it from any agent.** Connect your MCP client over stdio or loopback
+HTTP. See [Drive on Windows](../../docs/agents/windows-drive.md) for client
+settings, examples and how to time clicks between frames.
+
 ```
 freefall-app [--brain ws://127.0.0.1:8765/v1/session] [--frame-ms N] [--seconds N]
 freefall-app --check [--brain URL]
