@@ -292,11 +292,16 @@ impl std::fmt::Debug for OwnedBrain {
     }
 }
 
-/// [`ensure_owned`]'s error when a Freefall brain someone else started (the
-/// Start menu's) already answers at the app's address: its token is out of
-/// reach, so it would refuse the app.
-pub const ANOTHER_BRAIN: &str = "Another Freefall brain is already running (the \"Freefall brain\" window on the \
-     taskbar). Close it, then start Freefall again.";
+/// [`ensure_owned`]'s error when a Freefall brain someone else started
+/// already answers at the app's address: its token is out of reach, so it
+/// would refuse the app. Either Freefall is already running (its brain has
+/// no window: the app started it hidden, so the user acts on Freefall's
+/// status window), or the Start menu's "Freefall brain" window is open. A
+/// second `freefall-app` usually never gets here: it finds the first one
+/// and shows its status window instead.
+pub const ANOTHER_BRAIN: &str = "Another Freefall brain is already running. If Freefall is already open, use its \
+     status window (Stop, Resume, Quit), or click Quit there to close it. If the \"Freefall brain\" window from the \
+     Start menu is open, close it. Then start Freefall again.";
 
 /// Windows process creation flag: the console program started gets no
 /// console window. A GUI app has no console for the brain to share, so
@@ -555,12 +560,18 @@ mod tests {
         let asked = RefCell::new(Vec::new());
         let probe = probe_says(Listener::Freefall, &asked);
         let err = own_with(&url, Path::new("freefall-app.exe"), START_WAIT, 0, None, &probe).unwrap_err();
-        assert_eq!(
-            err,
-            "Another Freefall brain is already running (the \"Freefall brain\" window on the taskbar). \
-             Close it, then start Freefall again."
-        );
         assert_eq!(err, ANOTHER_BRAIN);
+        // Both ways it can happen, each with what the user can do (BR-2):
+        // Freefall already open (its brain has no window of its own), or
+        // the Start menu's brain window.
+        assert!(err.starts_with("Another Freefall brain is already running."), "{err}");
+        assert!(err.contains("use its status window (Stop, Resume, Quit)"), "{err}");
+        assert!(err.contains("click Quit there"), "{err}");
+        assert!(
+            err.contains("\"Freefall brain\" window from the Start menu is open, close it"),
+            "{err}"
+        );
+        assert!(!err.contains("taskbar"), "the app's brain has no window there: {err}");
         assert_eq!(*asked.borrow(), [addr], "probed once, at the asked address");
     }
 

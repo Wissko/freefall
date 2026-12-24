@@ -18,7 +18,8 @@
 //! - the app, `freefall-app`: owns its brain, asks for Drive consent in a
 //!   window the agent cannot answer, and keeps one Drive session open for
 //!   the brain's MCP tools, with Stop, Resume and the user's confirmations
-//!   in its own windows ([`app`], `win::ui`).
+//!   in its own windows ([`app`], `win::ui`). Any MCP client drives it,
+//!   whatever model is behind it; `--mcp-config` prints the entry to paste.
 //!
 //! Everything that decides something is OS-neutral and tested on any OS.
 //! The `win` module only calls the Windows APIs and is compiled on Windows

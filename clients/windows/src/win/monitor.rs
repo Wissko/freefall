@@ -2,10 +2,15 @@
 //! own with a message loop. Every event is passed on (CallNextHookEx); a copy
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
+//!
+//! Losing the hooks is latched ([`hooks_lost`]): from then on every
+//! [`Monitor::drain`] reports Esc twice, so a session that was resumed by
+//! mistake stops again at its next poll, and typing stops at once
+//! ([`user_input_count`]). The persistent app refuses Resume meanwhile.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::safety::UserEvent;
@@ -20,7 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::hooks::{self, Pumped};
 
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
-/// Set when GetMessageW fails on the hook thread (the hooks are gone).
+/// Set when the hook thread's loop ends without [`Monitor`]'s drop asking:
+/// GetMessageW failed, or a WM_QUIT came from elsewhere (any program running
+/// as the user can post one to that thread). The hooks are gone with the
+/// loop. It stays set until a new monitor has its hooks in place.
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 
@@ -34,13 +42,40 @@ fn now() -> f64 {
 /// events still go to the session, which decides Esc twice or a takeover.
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
 
-/// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
+/// The user-input count; `u64::MAX` while the hooks are lost (Esc twice can
 /// no longer be seen, so typing stops).
 pub fn user_input_count() -> u64 {
-    if LOST.load(Ordering::SeqCst) {
+    if hooks_lost() {
         return u64::MAX;
     }
     USER_INPUT.load(Ordering::SeqCst)
+}
+
+/// The input hooks are gone: Esc twice can no longer be seen. Latched until
+/// a new monitor installs them again, which the app never does: it keeps
+/// Drive stopped and asks the user to start Freefall again.
+pub fn hooks_lost() -> bool {
+    LOST.load(Ordering::SeqCst)
+}
+
+/// Whether the hook thread's loop ending this way loses the hooks: an
+/// error, or a WM_QUIT that no [`Monitor`]'s drop asked for.
+fn lost_at_end(end: Pumped, quit_asked: bool) -> bool {
+    match end {
+        Pumped::Failed => true,
+        Pumped::Quit => !quit_asked,
+        Pumped::Message => false,
+    }
+}
+
+/// What [`Monitor::drain`] returns: the user's events and, on every call
+/// while the hooks are lost, Esc twice, so the session stops again after
+/// any Resume rather than once.
+fn with_loss(mut events: Vec<UserEvent>, lost: bool, t: f64) -> Vec<UserEvent> {
+    if lost {
+        events.extend(hooks::hooks_lost(t));
+    }
+    events
 }
 
 fn forward(e: Option<UserEvent>) {
@@ -80,6 +115,8 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     thread: u32,
+    /// Set by drop before it posts WM_QUIT: that quit loses nothing.
+    quit_asked: Arc<AtomicBool>,
 }
 
 impl Monitor {
@@ -89,6 +126,8 @@ impl Monitor {
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
         now();
+        let quit_asked = Arc::new(AtomicBool::new(false));
+        let asked = quit_asked.clone();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         std::thread::Builder::new()
             .name("freefall-input-monitor".into())
@@ -112,21 +151,23 @@ impl Monitor {
                             return;
                         }
                     };
+                    // The hooks are in place again: Esc twice can be seen.
+                    LOST.store(false, Ordering::SeqCst);
                     let _ = ready_tx.send(Ok(GetCurrentThreadId()));
                     let mut msg = MSG::default();
-                    loop {
+                    let end = loop {
                         match hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0) {
                             Pumped::Message => {
                                 let _ = TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
                             }
-                            Pumped::Quit => break,
-                            Pumped::Failed => {
-                                // Never spin on -1: end the loop and stop the session.
-                                LOST.store(true, Ordering::SeqCst);
-                                break;
-                            }
+                            // Never spin on -1: the loop ends either way.
+                            end => break end,
                         }
+                    };
+                    if lost_at_end(end, asked.load(Ordering::SeqCst)) {
+                        // The session stops, and stays stopped.
+                        LOST.store(true, Ordering::SeqCst);
                     }
                     let _ = UnhookWindowsHookEx(kb);
                     let _ = UnhookWindowsHookEx(ms);
@@ -136,17 +177,14 @@ impl Monitor {
         let thread = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+        Ok(Monitor { rx, thread, quit_asked })
     }
 
-    /// Everything the user did since the last call. If the hook thread died,
-    /// Esc twice can no longer be seen: report it as pressed (fail-safe).
+    /// Everything the user did since the last call. While the hooks are
+    /// lost, Esc twice can no longer be seen: it is reported as pressed on
+    /// every call (fail-safe), not once.
     pub fn drain(&self) -> Vec<UserEvent> {
-        let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
-        if LOST.swap(false, Ordering::SeqCst) {
-            events.extend(hooks::hooks_lost(now()));
-        }
-        events
+        with_loss(self.rx.try_iter().collect(), hooks_lost(), now())
     }
 }
 
@@ -157,9 +195,60 @@ impl Drop for Monitor {
         {
             *g = None;
         }
+        // This WM_QUIT is ours: the hook thread ends without a loss.
+        self.quit_asked.store(true, Ordering::SeqCst);
         // SAFETY: ends the hook thread's message loop; it unhooks itself.
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefall_client_core::safety::{Decision, InputArbiter};
+
+    #[test]
+    fn a_quit_nobody_asked_for_loses_the_hooks() {
+        assert!(lost_at_end(Pumped::Failed, false));
+        assert!(
+            lost_at_end(Pumped::Failed, true),
+            "an error is a loss even on the way out"
+        );
+        assert!(
+            lost_at_end(Pumped::Quit, false),
+            "a WM_QUIT another program posted to the hook thread"
+        );
+        assert!(!lost_at_end(Pumped::Quit, true), "the monitor's own drop asked for it");
+        assert!(!lost_at_end(Pumped::Message, false));
+    }
+
+    #[test]
+    fn lost_hooks_stop_the_session_again_after_every_resume() {
+        // The session's arbiter, fed what drain returns; reset is what the
+        // session's Resume does (Client::resume_input).
+        let mut arbiter = InputArbiter::new();
+        for poll in 0..3 {
+            let t = 10.0 + f64::from(poll) * 0.1;
+            let decisions: Vec<Decision> = with_loss(Vec::new(), true, t)
+                .into_iter()
+                .map(|e| arbiter.observe(e, false))
+                .collect();
+            assert_eq!(decisions.last(), Some(&Decision::KillAll), "poll {poll}");
+            arbiter.kill.reset();
+        }
+        // The user's own events come first, untouched.
+        let click = UserEvent {
+            kind: freefall_client_core::safety::UserEventKind::MouseDown,
+            tag: 0,
+            t: 1.0,
+        };
+        assert_eq!(with_loss(vec![click], true, 2.0)[0], click);
+        assert_eq!(
+            with_loss(vec![click], false, 2.0),
+            [click],
+            "hooks alive: nothing added"
+        );
     }
 }

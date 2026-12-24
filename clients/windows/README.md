@@ -98,6 +98,7 @@ servers need no change: they find its brain on the port they already watch
 ```
 freefall-app [--brain ws://127.0.0.1:8765/v1/session] [--frame-ms N] [--seconds N]
 freefall-app --check [--brain URL]
+freefall-app --mcp-config claude|codex|json [--brain URL]
 ```
 
 Start: put `freefall-app.exe` in the `bin` folder of a Freefall install, next
@@ -108,19 +109,24 @@ to `freefall-windows.exe` (the MSI does not ship it yet), and run it. Then:
    console window. That brain serves this app only and stops when the app
    quits. A launcher's brain is used only if it proves the token the launcher
    gave the app. The app never shares a Freefall brain someone else runs and
-   never moves to another port, where the MCP servers would not find it. So
+   never moves to another port, where the MCP servers would not find it. One
+   app runs at a time: starting `freefall-app` again while it runs brings the
+   running app's status window back on screen and exits with code 0. So
    nothing else may hold port 8765: if a Freefall brain already answers there
-   (the Start menu's "Freefall brain" window, or another `freefall-app`), it
-   says so and exits with code 3; close that one first. If another program
-   holds the port, it names the port and exits with code 1.
+   (the Start menu's "Freefall brain" window), it says so and exits with
+   code 3; close that one first. If another program holds the port, it names
+   the port and exits with code 1.
 2. It asks for Drive consent in a window of its own: Allow Drive or Cancel.
    Only a real mouse click on Allow counts: the agent's own input is tagged
    and refused, and nothing counts in the window's first half second. Cancel,
    Esc or the window's X quits, and the brain stops with the app.
 3. It opens one Drive session, full screen on display 1. Before the first
-   frame it names who receives the screen and asks Yes or No when that set
-   of recipients is new (kept in `~/.freefall/client-consent.json`, shared
-   with `freefall-windows`). No quits.
+   frame it asks, in a window like the consent window, who may receive the
+   screen when that set of recipients is new (kept in
+   `~/.freefall/client-consent.json`, shared with `freefall-windows`): each
+   hosted service the brain names, one per line, and any AI agent that uses
+   Freefall's MCP tools, with the model provider it uses. Only a real click
+   on Share counts; Cancel, or closing the window, quits.
 4. It keeps the session open: a frame every second while idle
    (`--frame-ms`), the brain's commands as they come. A click-through "Drive
    on" pill at the top of the screen and the status window show what happens.
@@ -130,15 +136,21 @@ Held keys and buttons are let go, queued commands fail and every open
 confirmation is denied. Nothing runs and no frame is sent until you click
 Resume: nothing the brain or the agent sends can resume. Moving the mouse or
 pressing a key while the agent acts takes over from it. Quit, or closing the
-status window, ends the app and its brain.
+status window, ends the app and its brain. If Windows drops Freefall's input
+hooks, Esc twice can no longer be seen: Drive stops and stays stopped,
+Resume does nothing, and the status window asks you to quit Freefall and
+start it again.
 
 Confirmations: when the brain asks before a risky step (pressing Return, or
 typing text with spaces when nothing reports the focused field, for example),
 a small window at the bottom right says what the agent wants to do, with
 Allow and Deny. Only your mouse click answers (Enter and Space do nothing),
 and no answer before the countdown ends (60 s at most) is a no. While a
-question is on screen nothing is posted, and what the agent held is let go
-before it shows.
+question is on screen nothing is posted. Keys the agent holds stay down, so
+the step you approve runs as the window describes it (`press delete (held:
+shift)` stays Shift+Delete), and moving the mouse to answer is no takeover.
+A mouse button the agent holds (a drag) is let go before the question, and
+that step is denied, since it can no longer run as described.
 
 Freefall's own windows are left out of the frames (Windows 10 2004 or later;
 the status line says when Windows refuses), the agent's points and keys are
@@ -152,8 +164,32 @@ or `cmd /c "freefall-app --check > check.txt"`. PowerShell's own `>` does not
 wait for a windowed program and captures nothing.
 
 `--seconds N` quits by itself N seconds after you allowed Drive. Exit codes:
-0 when you quit or said no, 1 when Freefall cannot start, 2 for a bad
-argument, 3 when another Freefall's brain holds the port.
+0 when you quit or said no (or Freefall was already running), 1 when
+Freefall cannot start, 2 for a bad argument, 3 when another Freefall's brain
+holds the port.
+
+Connect any agent: any MCP client can drive the app, whatever model is
+behind it (Claude Code or Claude Desktop, Codex, Bionic, Cursor and others).
+Each one starts Freefall's MCP server with the bundled brain's Python
+(`brain\python\python.exe -I -B -m freefall.cli mcp`), and that server finds
+the app's brain on the brain port. `--mcp-config` prints the entry to paste,
+with this install's path filled in and escaped for its format, and starts,
+captures and shows nothing:
+
+- `claude`: the `claude mcp add` command for Claude Code, and the same
+  server as an entry for `~/.claude.json`.
+- `codex`: a `[mcp_servers.freefall]` table for `~/.codex/config.toml`, with
+  `tool_timeout_sec = 120`, since a confirmation can keep `freefall_act`
+  waiting 60 s, plus 30 s per command.
+- `json`: `{"mcpServers": {"freefall": ...}}` for Bionic's `mcp.json`,
+  Cursor, Claude Desktop and other clients.
+
+With `--brain` on another port, the entry also sets `FREEFALL_PORT` so the
+MCP server looks there. As for `--check`, send the output somewhere:
+`cmd /c "freefall-app --mcp-config codex > freefall.toml"`. Without a
+bundled brain next to the app it says so and exits with code 1. Client
+settings, the HTTP transport and how to time clicks between frames are in
+[Drive on Windows](../../docs/agents/windows-drive.md).
 
 The app writes its steps and the session's events to
 `%USERPROFILE%\.freefall\app.log`, with times in UTC (over 1 MiB at start, the
@@ -162,10 +198,11 @@ or what a confirmation asks, only the confirmation's id.
 
 Limits to know:
 
-- Another program running as you can still click Freefall's windows or post
-  messages to them. The guards (tagged input refused, the half-second
-  settle, no answer by keyboard or by a message sent from another thread)
-  keep the agent out, not every program on the PC.
+- Another program running as you can still click Freefall's windows with
+  input it injects without Freefall's tag, which moves the pointer where you
+  can see it. The guards (tagged input refused, the half-second settle, no
+  answer by keyboard or by a message posted or sent to the windows) keep
+  the agent out, not every program on the PC.
 - Windows running as administrator are out of the agent's reach, and Esc
   twice may not reach Freefall while one of them is in front: click a normal
   window first.
