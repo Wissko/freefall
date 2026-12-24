@@ -431,6 +431,56 @@ pub fn require_off_own_windows(
     Ok(())
 }
 
+/// Refused: the window a line would go to belongs to a process that runs
+/// at a higher integrity level than Freefall's own (as administrator).
+pub const ELEVATED_WINDOW: &str = "off_target_window: that window runs as administrator, out of Freefall's reach";
+
+/// Drive mode: Windows drops input aimed at a window whose process runs at
+/// a higher integrity level than Freefall's own (an elevated Task Manager,
+/// an admin terminal, an installer), while SendInput still counts it as
+/// sent, and Freefall's hooks never see it come back: the heartbeat would
+/// take them for lost. So a line that would go there is refused as a whole
+/// before anything of it is posted. Key lines (type, press, hold and release
+/// of keys) go to the window in front: `front_owner` is its process (0: no
+/// window in front, no refusal). A click, a double click, a drag (where it
+/// presses), a scroll and a held mouse button go to the top-level window
+/// under the point: `owner_at`, as in [`require_off_own_windows`] (0: no
+/// window there). A move alone and a button release are not checked.
+/// `level` reads a process's integrity level (the last subauthority of its
+/// token's integrity SID), None when the process or its token cannot be
+/// opened or read, which counts as higher; `mine` is Freefall's own. Each
+/// process is read once per line. `cursor` is where the pointer is now.
+pub fn require_reachable(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    owner_at: &dyn Fn(f64, f64) -> u32,
+    front_owner: u32,
+    level: &dyn Fn(u32) -> Option<u32>,
+    mine: u32,
+) -> Result<(), String> {
+    let mut at = cursor;
+    let mut reachable: Vec<u32> = Vec::new();
+    for e in events {
+        let receiver = match e {
+            PlannedEvent::MouseMove { x, y } => {
+                at = (*x, *y);
+                continue;
+            }
+            PlannedEvent::MouseDown { .. } | PlannedEvent::Scroll { .. } => owner_at(at.0, at.1),
+            PlannedEvent::KeyDown { .. } | PlannedEvent::KeyUp { .. } | PlannedEvent::Unicode { .. } => front_owner,
+            PlannedEvent::MouseUp { .. } | PlannedEvent::Sleep { .. } => continue,
+        };
+        if receiver == 0 || reachable.contains(&receiver) {
+            continue;
+        }
+        if level(receiver).is_none_or(|l| l > mine) {
+            return Err(ELEVATED_WINDOW.into());
+        }
+        reachable.push(receiver);
+    }
+    Ok(())
+}
+
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
 /// SendInput batches split at sleeps. `send` returns how many records
@@ -544,18 +594,24 @@ pub fn let_go_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) 
     records_each(&held.let_go_events(), screen, layout)
 }
 
-/// How many of `records` the low-level hooks see come back as a key, a
-/// button or a wheel (`hooks::agent_press`): all but pointer moves and
-/// pauses.
-pub fn presses(records: &[Record]) -> usize {
-    records
-        .iter()
-        .filter(|r| match r {
-            Record::Key { .. } => true,
-            Record::Mouse { flags, .. } => flags & MOUSEEVENTF_MOVE == 0,
-            Record::Sleep { .. } => false,
-        })
-        .count()
+/// Mouse record flags that press: a button going down, a wheel turning.
+const MOUSE_PRESS_FLAGS: u32 = 0x0002 | 0x0008 | 0x0020 | MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL;
+
+/// What of `records` the heartbeat waits to see come back through the
+/// low-level hooks (`hooks::Heartbeats`, `hooks::agent_press`): the key
+/// records, which WH_KEYBOARD_LL sees, and the button and wheel records,
+/// which WH_MOUSE_LL sees, as (keys, buttons and wheels). Only what presses
+/// counts: a key or a button going down, a wheel turning. A pointer move may
+/// never come back, and letting go (key and button ups alone, all that a
+/// release sends) is never waited for: a release goes out wherever it
+/// lands, a window running as administrator included, whose input never
+/// reaches the hooks.
+pub fn presses(records: &[Record]) -> (usize, usize) {
+    records.iter().fold((0, 0), |(keys, mouse), r| match *r {
+        Record::Key { flags, .. } if flags & KEYEVENTF_KEYUP == 0 => (keys + 1, mouse),
+        Record::Mouse { flags, .. } if flags & MOUSE_PRESS_FLAGS != 0 => (keys, mouse + 1),
+        _ => (keys, mouse),
+    })
 }
 
 fn records_each(events: &[PlannedEvent], screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
@@ -1641,23 +1697,215 @@ mod tests {
     }
 
     #[test]
-    fn every_record_but_a_move_comes_back_through_the_hooks_as_a_press() {
-        // rr-safety-silent-hook-removal-undetected: what the heartbeat waits
-        // for after a click, a scroll and two typed characters.
+    fn keys_and_buttons_are_waited_for_by_their_own_hook_and_releases_never() {
+        // rr-safety-silent-hook-removal-undetected and rr2-heartbeat-one-seen-time:
+        // what each hook's heartbeat waits for after a click, a scroll, shift
+        // and two typed characters: the keyboard hook's keys, the mouse
+        // hook's buttons and wheels, each counted where it presses.
         let events = [
             PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
             PlannedEvent::MouseDown { button: Button::Left },
             PlannedEvent::MouseUp { button: Button::Left },
-            PlannedEvent::Scroll { dx: 0, dy: -3 },
+            PlannedEvent::Scroll { dx: 1, dy: -3 },
             PlannedEvent::KeyDown { key: "shift".into() },
             PlannedEvent::Unicode { text: "ab".into() },
             PlannedEvent::Sleep { ms: 5 },
         ];
         let records = records(&events, SCREEN).unwrap();
-        assert_eq!(records.len(), 10, "{records:?}");
-        assert_eq!(presses(&records), 8, "all but the move and the pause");
-        assert_eq!(presses(&records[..1]), 0, "a move alone may never come back");
-        assert_eq!(presses(&[]), 0);
+        assert_eq!(records.len(), 11, "{records:?}");
+        assert_eq!(presses(&records), (3, 3), "shift, a and b; the click and two wheels");
+        assert_eq!(presses(&records[..1]), (0, 0), "a move alone may never come back");
+        assert_eq!(presses(&records[..2]), (0, 1));
+        assert_eq!(presses(&records[6..8]), (1, 0), "a typed character");
+        assert_eq!(presses(&[]), (0, 0));
+        // w32-heartbeat-elevated-false-loss: what a release sends is never
+        // waited for, nor a line that only lets go.
+        let mut held = Held::default();
+        for e in [
+            PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+            PlannedEvent::KeyDown { key: "control".into() },
+            PlannedEvent::MouseDown { button: Button::Right },
+            PlannedEvent::MouseMove { x: 300.0, y: 10.0 },
+        ] {
+            held.apply(&e);
+        }
+        let release = release_records(&held, SCREEN, &no_layout);
+        let let_go = let_go_records(&held, SCREEN, &no_layout);
+        assert_eq!((release.len(), let_go.len()), (2, 3), "{release:?} {let_go:?}");
+        assert_eq!(presses(&release), (0, 0));
+        assert_eq!(presses(&let_go), (0, 0), "the move back and the ups");
+        let ups = [
+            PlannedEvent::KeyUp { key: "control".into() },
+            PlannedEvent::MouseUp { button: Button::Right },
+        ];
+        assert_eq!(presses(&super::records(&ups, SCREEN).unwrap()), (0, 0));
+    }
+
+    #[test]
+    fn the_releases_drive_sends_on_its_way_out_are_never_waited_for() {
+        // w32-heartbeat-elevated-false-loss: a stop mid-line (another window
+        // came to the front, say one running as administrator) and a batch
+        // Windows cut short let go of what the agent holds, wherever that
+        // lands; the heartbeat waits only for the line's own presses.
+        let mut held = Held::default();
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let r = drive(
+            &[
+                PlannedEvent::KeyDown { key: "shift".into() },
+                PlannedEvent::Unicode { text: "abc".into() },
+            ],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Err("off_target_window: another window came to the front while typing".into()),
+        );
+        assert!(r.is_err());
+        assert_eq!(sent.len(), 2, "shift + a, then the release");
+        assert_eq!(presses(&sent[0]), (2, 0));
+        assert_eq!(presses(&sent[1]), (0, 0), "the release: {:?}", sent[1]);
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let mut first = true;
+        let r = drive(
+            &[
+                PlannedEvent::KeyDown { key: "control".into() },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::Unicode { text: "a".into() },
+            ],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                if std::mem::take(&mut first) { 3 } else { b.len() }
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        );
+        assert!(r.unwrap_err().contains("released"));
+        assert_eq!(sent.len(), 2);
+        assert_eq!(presses(&sent[1]), (0, 0), "the cut-short release: {:?}", sent[1]);
+    }
+
+    #[test]
+    fn a_line_to_a_window_running_as_administrator_is_refused_before_it_is_posted() {
+        // w32-heartbeat-elevated-false-loss: Windows drops input aimed at a
+        // window of a higher integrity level, SendInput counts it as sent,
+        // and the hooks never see it come back. Integrity levels are RIDs:
+        // low 0x1000, medium 0x2000, high (as administrator) 0x3000.
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        // Under the point, by x: an app at Freefall's own level (11), an
+        // elevated Task Manager (12), a process whose token cannot be read
+        // (13), a lower one (14, a Store app), then no window at all.
+        let owner_at = |x: f64, _y: f64| match x {
+            x if x < 500.0 => 11,
+            x if x < 1000.0 => 12,
+            x if x < 1500.0 => 13,
+            x if x < 2000.0 => 14,
+            _ => 0,
+        };
+        let reads = std::cell::RefCell::new(Vec::new());
+        let level = |pid: u32| {
+            reads.borrow_mut().push(pid);
+            match pid {
+                11 => Some(MEDIUM),
+                12 => Some(HIGH),
+                14 => Some(LOW),
+                _ => None,
+            }
+        };
+        let check = |events: &[PlannedEvent], cursor, front| {
+            require_reachable(events, cursor, &owner_at, front, &level, MEDIUM)
+        };
+        let refused: Result<(), String> = Err(ELEVATED_WINDOW.into());
+        let click = |x| {
+            [
+                PlannedEvent::MouseMove { x, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ]
+        };
+        // Clicks: equal, lower, higher, a lookup that fails, no window.
+        assert!(check(&click(100.0), (700.0, 10.0), 12).is_ok(), "Freefall's own level");
+        assert!(check(&click(1700.0), (700.0, 10.0), 12).is_ok(), "a lower level");
+        assert_eq!(check(&click(700.0), (100.0, 10.0), 11), refused, "as administrator");
+        assert_eq!(
+            check(&click(1200.0), (100.0, 10.0), 11),
+            refused,
+            "unreadable counts as higher"
+        );
+        assert!(check(&click(2500.0), (700.0, 10.0), 12).is_ok(), "no window there");
+        // Keys go to the window in front, wherever the pointer is: equal,
+        // lower, higher, a lookup that fails, no window in front.
+        let typing = [PlannedEvent::Unicode { text: "hi".into() }];
+        assert!(check(&typing, (700.0, 10.0), 11).is_ok());
+        assert!(check(&typing, (700.0, 10.0), 14).is_ok());
+        assert_eq!(check(&typing, (100.0, 10.0), 12), refused);
+        assert_eq!(check(&typing, (100.0, 10.0), 13), refused);
+        assert!(check(&typing, (700.0, 10.0), 0).is_ok(), "no window in front");
+        // Press, hold and release of keys alike.
+        let press = [
+            PlannedEvent::KeyDown { key: "control".into() },
+            PlannedEvent::KeyDown { key: "c".into() },
+            PlannedEvent::KeyUp { key: "c".into() },
+            PlannedEvent::KeyUp { key: "control".into() },
+        ];
+        assert_eq!(check(&press, (100.0, 10.0), 12), refused);
+        assert_eq!(check(&press[..1], (100.0, 10.0), 12), refused, "hold");
+        assert_eq!(check(&press[3..], (100.0, 10.0), 12), refused, "release of a key");
+        // A drag is checked where it presses, a scroll where it turns, a
+        // held button where the pointer is.
+        let drag = |x1, x2| {
+            [
+                PlannedEvent::MouseMove { x: x1, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseMove { x: x2, y: 10.0 },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ]
+        };
+        assert_eq!(check(&drag(700.0, 100.0), (100.0, 10.0), 11), refused);
+        assert!(check(&drag(100.0, 700.0), (700.0, 10.0), 11).is_ok());
+        let scroll = [
+            PlannedEvent::MouseMove { x: 700.0, y: 10.0 },
+            PlannedEvent::Scroll { dx: 0, dy: -3 },
+        ];
+        assert_eq!(check(&scroll, (100.0, 10.0), 11), refused);
+        assert_eq!(check(&scroll[1..], (700.0, 10.0), 11), refused, "at the cursor");
+        let hold = [PlannedEvent::MouseDown { button: Button::Left }];
+        assert_eq!(check(&hold, (700.0, 10.0), 11), refused);
+        assert!(check(&hold, (100.0, 10.0), 12).is_ok());
+        // A move alone, a button release and a pause are never checked.
+        let quiet = [
+            PlannedEvent::MouseMove { x: 700.0, y: 10.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+            PlannedEvent::Sleep { ms: 5 },
+        ];
+        reads.borrow_mut().clear();
+        assert!(check(&quiet, (1200.0, 10.0), 12).is_ok());
+        assert!(reads.borrow().is_empty(), "nothing read: {:?}", reads.borrow());
+        // Each process is read once per line.
+        let double = [
+            PlannedEvent::MouseMove { x: 100.0, y: 10.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert!(check(&double, (0.0, 10.0), 11).is_ok());
+        assert!(check(&press, (0.0, 10.0), 11).is_ok());
+        assert_eq!(*reads.borrow(), [11, 11], "one read per line");
+        // Freefall itself running as administrator reaches those windows.
+        assert!(require_reachable(&click(700.0), (0.0, 0.0), &owner_at, 12, &level, HIGH).is_ok());
+        assert_eq!(
+            ELEVATED_WINDOW,
+            "off_target_window: that window runs as administrator, out of Freefall's reach"
+        );
     }
 
     #[test]

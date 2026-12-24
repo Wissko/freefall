@@ -3,24 +3,29 @@
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
 //!
-//! Losing the hooks is latched ([`hooks_lost`]): from then on every
-//! [`Monitor::drain`] reports the loss ([`hooks::hooks_lost`]). The session
-//! stops on it as on Esc twice, but for good and with its own reason: it
-//! refuses Resume (`Client::resume_input`), and so does the persistent app.
-//! Typing stops at once ([`user_input_count`]).
+//! Losing the hooks is latched ([`hooks_lost`], [`loss`]) until a new
+//! monitor has its hooks in place: meanwhile every [`Monitor::drain`]
+//! reports the loss ([`hooks::hooks_lost`]). The session stops on it as on
+//! Esc twice, with its own reason, and refuses Resume
+//! (`Client::resume_input`), and so does the persistent app. Typing stops
+//! at once ([`user_input_count`]).
 //!
-//! The hooks are lost when their thread's loop ends unasked, and also when
-//! Windows removes them without notice, which it does to a hook that once
-//! answers later than LowLevelHooksTimeout (a busy PC): the agent's own
-//! keys, buttons and wheels then stop coming back through them
-//! ([`hooks::Heartbeat`], fed by [`note_posted`]).
+//! The hooks are lost when their thread's loop ends unasked
+//! ([`Loss::Thread`]), and also when Windows removes one of them without
+//! notice, which it does to a hook that once answers later than
+//! LowLevelHooksTimeout (a busy PC): the agent's own keys, or its buttons
+//! and wheels, then stop coming back through it ([`Loss::Heartbeat`]; one
+//! [`hooks::Heartbeat`] per hook, fed by [`note_posted`]). After a heartbeat
+//! loss the app drops its monitor and starts a new one: each monitor's
+//! hooks are installed and removed on its own thread, which runs their
+//! message loop.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::hooks::Heartbeat;
+use crate::hooks::{Heartbeats, Loss};
 
 use freefall_client_core::safety::UserEvent;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
@@ -39,16 +44,22 @@ static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 /// as the user can post one to that thread). The hooks are gone with the
 /// loop. It stays set until a new monitor has its hooks in place.
 static LOST: AtomicBool = AtomicBool::new(false);
+/// Set once the agent's own presses stopped coming back through one of the
+/// hooks ([`Heartbeats`]): Windows removed it without notice, or a program
+/// swallowed them. It stays set until a new monitor has its hooks in place.
+static BEAT_LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 /// Set while a monitor's hooks are in place: only then must the agent's
 /// presses come back through them.
 static ARMED: AtomicBool = AtomicBool::new(false);
-/// When the hooks last saw one of the agent's presses ([`now`], as f64
-/// bits; [`NEVER`] before the first).
-static AGENT_SEEN: AtomicU64 = AtomicU64::new(NEVER);
+/// When the keyboard hook last saw one of the agent's presses ([`now`], as
+/// f64 bits; [`NEVER`] before the first).
+static KEY_SEEN: AtomicU64 = AtomicU64::new(NEVER);
+/// When the mouse hook last saw one of the agent's buttons or wheels.
+static MOUSE_SEEN: AtomicU64 = AtomicU64::new(NEVER);
 const NEVER: u64 = u64::MAX;
-/// The agent's batches still waiting to come back through the hooks.
-static HEARTBEAT: Mutex<Heartbeat> = Mutex::new(Heartbeat::new());
+/// The agent's batches still waiting to come back, through each hook.
+static HEARTBEAT: Mutex<Heartbeats> = Mutex::new(Heartbeats::new());
 
 fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -70,39 +81,52 @@ pub fn user_input_count() -> u64 {
 }
 
 /// The input hooks are gone: Esc twice can no longer be seen. Latched until
-/// a new monitor installs them again, which the app never does: it keeps
-/// Drive stopped and asks the user to start Freefall again. Also latched
-/// here once the agent's own presses stopped coming back through them
-/// ([`hooks::Heartbeat`]): Windows removed them without notice.
+/// a new monitor installs them again ([`loss`] says why).
 pub fn hooks_lost() -> bool {
+    loss().is_some()
+}
+
+/// Why the input hooks are lost, None while they work. Latched until a new
+/// monitor has its hooks in place: [`Loss::Thread`] once the hook thread's
+/// loop ended unasked, [`Loss::Heartbeat`] once the agent's own presses
+/// stopped coming back through one of the hooks ([`hooks::Heartbeats`]),
+/// which this latches. The app puts the hooks back after a heartbeat loss,
+/// a few times at most (`hooks::Reinstalls`); after a thread loss it keeps
+/// Drive stopped until Freefall starts again.
+pub fn loss() -> Option<Loss> {
     if LOST.load(Ordering::SeqCst) {
-        return true;
+        return Some(Loss::Thread);
+    }
+    if BEAT_LOST.load(Ordering::SeqCst) {
+        return Some(Loss::Heartbeat);
     }
     if ARMED.load(Ordering::SeqCst) && heartbeat_lost() {
-        LOST.store(true, Ordering::SeqCst);
-        return true;
+        BEAT_LOST.store(true, Ordering::SeqCst);
+        return Some(Loss::Heartbeat);
     }
-    false
+    None
 }
 
 fn heartbeat_lost() -> bool {
-    let seen = match AGENT_SEEN.load(Ordering::SeqCst) {
+    let seen = |hook: &AtomicU64| match hook.load(Ordering::SeqCst) {
         NEVER => None,
         bits => Some(f64::from_bits(bits)),
     };
+    let (keys, mouse) = (seen(&KEY_SEEN), seen(&MOUSE_SEEN));
     let now = now();
-    HEARTBEAT.lock().is_ok_and(|mut beat| beat.lost(seen, now))
+    HEARTBEAT.lock().is_ok_and(|mut beats| beats.lost(keys, mouse, now))
 }
 
-/// The agent's input is about to go out with `presses` keys, buttons and
-/// wheels (`keys::presses`): while a monitor runs, the hooks must see them
-/// come back. Call it with the time taken before the batch was sent.
-pub fn note_posted(presses: usize, sent_at: f64) {
-    if presses > 0
+/// The agent's input is about to go out with `keys` key presses and
+/// `mouse` button and wheel presses (`keys::presses`): while a monitor
+/// runs, each hook must see its own come back. Call it with the time taken
+/// before the batch was sent.
+pub fn note_posted(keys: usize, mouse: usize, sent_at: f64) {
+    if (keys > 0 || mouse > 0)
         && ARMED.load(Ordering::SeqCst)
-        && let Ok(mut beat) = HEARTBEAT.lock()
+        && let Ok(mut beats) = HEARTBEAT.lock()
     {
-        beat.posted(sent_at);
+        beats.posted(keys, mouse, sent_at);
     }
 }
 
@@ -131,7 +155,10 @@ fn with_loss(mut events: Vec<UserEvent>, lost: bool, t: f64) -> Vec<UserEvent> {
     events
 }
 
-fn forward(e: Option<UserEvent>) {
+/// One hook's event to the session. `seen` is that hook's own heartbeat:
+/// the keyboard hook marks [`KEY_SEEN`] and the mouse hook [`MOUSE_SEEN`],
+/// so a hook Windows removed is never covered by the other one.
+fn forward(e: Option<UserEvent>, seen: &AtomicU64) {
     if let Some(e) = &e
         && hooks::counts_as_user_input(e)
     {
@@ -140,7 +167,7 @@ fn forward(e: Option<UserEvent>) {
     if let Some(e) = &e
         && hooks::agent_press(e)
     {
-        AGENT_SEEN.store(e.t.to_bits(), Ordering::SeqCst);
+        seen.store(e.t.to_bits(), Ordering::SeqCst);
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())
         && let Ok(guard) = sink.lock()
@@ -154,7 +181,10 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        forward(
+            hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()),
+            &KEY_SEEN,
+        );
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -164,7 +194,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()), &MOUSE_SEEN);
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -178,7 +208,9 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// Install both hooks. One monitor per process.
+    /// Install both hooks, on a thread of their own that runs their message
+    /// loop. One monitor per process: a new one starts once the last is
+    /// dropped (its drop ends its thread, which takes its hooks off).
     pub fn start() -> Result<Monitor, String> {
         let (tx, rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
@@ -211,11 +243,13 @@ impl Monitor {
                     };
                     // The hooks are in place again: Esc twice can be seen,
                     // and the agent's presses must come back through them.
-                    if let Ok(mut beat) = HEARTBEAT.lock() {
-                        beat.clear();
+                    if let Ok(mut beats) = HEARTBEAT.lock() {
+                        beats.clear();
                     }
-                    AGENT_SEEN.store(NEVER, Ordering::SeqCst);
+                    KEY_SEEN.store(NEVER, Ordering::SeqCst);
+                    MOUSE_SEEN.store(NEVER, Ordering::SeqCst);
                     ARMED.store(true, Ordering::SeqCst);
+                    BEAT_LOST.store(false, Ordering::SeqCst);
                     LOST.store(false, Ordering::SeqCst);
                     let _ = ready_tx.send(Ok(GetCurrentThreadId()));
                     let mut msg = MSG::default();

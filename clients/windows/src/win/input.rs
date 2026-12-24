@@ -5,9 +5,14 @@
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`). Drive input never
-//! lands on Freefall's own windows (`keys::require_off_own_windows`), and
-//! nothing is posted while one of them waits for the user ([`INPUT_BLOCKED`]).
+//! lands on Freefall's own windows (`keys::require_off_own_windows`), nor
+//! on a window that runs as administrator (`keys::require_reachable`):
+//! Windows would drop it while SendInput counts it as sent. Nothing is
+//! posted while one of Freefall's windows waits for the user
+//! ([`INPUT_BLOCKED`]). What a line presses must come back through the
+//! input hooks ([`monitor::note_posted`]); letting go never has to.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -15,8 +20,13 @@ use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenIntegrityLevel,
+};
+use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
@@ -71,6 +81,63 @@ fn root_owner_at(x: f64, y: f64) -> u32 {
     };
     // SAFETY: plain queries; a null window answers pid 0.
     probe::pid_of(unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) })
+}
+
+/// The integrity level Freefall takes for its own when that cannot be
+/// read: medium (the RID of the medium mandatory level), a standard user's.
+const MEDIUM_LEVEL: u32 = 0x2000;
+
+/// A kernel handle, closed when dropped.
+struct Owned(HANDLE);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened here and is closed once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// The integrity level of process `pid`: the last subauthority (RID) of its
+/// token's integrity SID, 0x2000 for medium and 0x3000 for high (as
+/// administrator). None when the process or its token cannot be opened or
+/// read, which `keys::require_reachable` counts as higher.
+fn integrity_level(pid: u32) -> Option<u32> {
+    // SAFETY: query rights only, and both handles are closed by `Owned`.
+    // The buffer is aligned for TOKEN_MANDATORY_LABEL and holds it and the
+    // SID it points to (84 bytes at most); the SID is checked before use.
+    unsafe {
+        let process = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        let mut token = HANDLE::default();
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut token).ok()?;
+        let token = Owned(token);
+        let mut label = [0u64; 16];
+        let mut len = 0u32;
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(label.as_mut_ptr().cast()),
+            size_of_val(&label) as u32,
+            &mut len,
+        )
+        .ok()?;
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        if !IsValidSid(sid).as_bool() {
+            return None;
+        }
+        let count = u32::from(*GetSidSubAuthorityCount(sid));
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(sid, count - 1))
+    }
+}
+
+/// Freefall's own integrity level, read once (medium when it cannot be read).
+fn own_level() -> u32 {
+    static OWN: OnceLock<u32> = OnceLock::new();
+    *OWN.get_or_init(|| integrity_level(std::process::id()).unwrap_or(MEDIUM_LEVEL))
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -212,24 +279,32 @@ fn input(r: &Record) -> Option<INPUT> {
     })
 }
 
-/// One SendInput call; returns how many records Windows accepted. The keys,
-/// buttons and wheels among them must come back through the input hooks
-/// ([`monitor::note_posted`]): Windows may have removed the hooks silently.
-fn send(records: &[Record]) -> usize {
+/// One SendInput call; returns how many records Windows accepted.
+fn send_input(records: &[Record]) -> usize {
     let inputs: Vec<INPUT> = records.iter().filter_map(input).collect();
     if inputs.is_empty() {
         return records.len();
     }
-    let sent_at = monitor::clock();
     // SAFETY: a slice of fully initialized INPUT records.
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
+}
+
+/// One SendInput call for a line; returns how many records Windows
+/// accepted. The keys, buttons and wheels they press must come back through
+/// their own input hook ([`monitor::note_posted`], `keys::presses`): Windows
+/// may have removed one silently. The releases `keys::drive` sends on its
+/// way out press nothing, so nothing of them is waited for.
+fn send(records: &[Record]) -> usize {
+    let sent_at = monitor::clock();
+    let sent = send_input(records);
     let taken: Vec<Record> = records
         .iter()
         .filter(|r| !matches!(r, Record::Sleep { .. }))
         .take(sent)
         .cloned()
         .collect();
-    monitor::note_posted(keys::presses(&taken), sent_at);
+    let (keys, mouse) = keys::presses(&taken);
+    monitor::note_posted(keys, mouse, sent_at);
     sent
 }
 
@@ -266,9 +341,21 @@ impl WinInput {
         };
         let cursor = (cursor.x as f64, cursor.y as f64);
         let me = std::process::id();
+        let front_owner = probe::pid_of(in_front);
         // Freefall's own windows answer to the user only, in full screen as
         // in Private mode. Checked before anything is sent.
-        keys::require_off_own_windows(events, cursor, &root_owner_at, probe::pid_of(in_front), me)?;
+        keys::require_off_own_windows(events, cursor, &root_owner_at, front_owner, me)?;
+        // Windows drops input aimed at a window that runs as administrator
+        // while SendInput counts it as sent, and the hooks never see it.
+        // Checked before anything is sent.
+        keys::require_reachable(
+            events,
+            cursor,
+            &root_owner_at,
+            front_owner,
+            &integrity_level,
+            own_level(),
+        )?;
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -376,7 +463,10 @@ impl WinInput {
         let records = records_for(&self.held, screen, &layout_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
-        if send(&records) < records.len() {
+        // Never waited for by the heartbeat: letting go goes out wherever it
+        // lands, a window running as administrator included, whose input
+        // never reaches the hooks.
+        if send_input(&records) < records.len() {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
@@ -405,5 +495,19 @@ mod tests {
         // Cleared: background goes on to its own checks (no target here).
         let no_target: Result<&'static str, String> = Err("no_target_app".into());
         assert_eq!(input.post(&[], Mode::Background, None), no_target);
+    }
+
+    #[test]
+    fn freefalls_own_integrity_level_is_read_and_a_missing_process_has_none() {
+        // w32-heartbeat-elevated-false-loss: the level keys::require_reachable
+        // compares with. Only this process is opened; nothing is posted.
+        let mine = integrity_level(std::process::id()).expect("Freefall's own level");
+        assert!((0x1000..=0x4000).contains(&mine), "{mine:#x}");
+        assert_eq!(own_level(), mine);
+        assert_eq!(
+            integrity_level(u32::MAX - 2),
+            None,
+            "no such process: counted as higher"
+        );
     }
 }

@@ -20,9 +20,12 @@
 //!   confirmation run on the main thread (`win::ui`). The session runs on a
 //!   thread of its own, where the client and its backends are built (they
 //!   are not Send). Esc twice or Stop stops everything until the user clicks
-//!   Resume; Quit, or closing the status window, ends the app. Once the input
-//!   hooks are lost, Esc twice can no longer be seen: Drive stays stopped and
-//!   Resume does nothing (`win::monitor::hooks_lost`).
+//!   Resume; Quit, or closing the status window, ends the app. While the
+//!   input hooks are lost, Esc twice can no longer be seen: Drive stops and
+//!   Resume does nothing (`win::monitor::hooks_lost`). When only their
+//!   heartbeat stopped, the app puts them back and the user's Resume works
+//!   again, three times in ten minutes at most ([`LossNotice`]); otherwise
+//!   Drive stays stopped until Freefall starts again.
 //! - While a question waits for the user nothing is posted
 //!   (`win::input::INPUT_BLOCKED`, the windows' `PROMPT_OPEN`), and the
 //!   agent holds nothing: the session lets go of its keys before the
@@ -54,6 +57,7 @@ use freefall_client_core::session::{CONFIRM_WAIT_MAX_S, reasons};
 use freefall_client_core::transport;
 
 use crate::brain;
+use crate::hooks::{Loss, MAX_REINSTALLS, REINSTALL_WINDOW_S, Reinstalls};
 
 /// The app's command line.
 #[derive(Debug, Clone, PartialEq)]
@@ -680,17 +684,27 @@ pub fn shown_countdown(countdown_s: f64) -> f64 {
 /// Why Drive stopped once the input hooks are lost: Esc twice can no
 /// longer be seen, so it is not "Esc pressed twice".
 pub const HOOKS_LOST: &str = "Freefall can no longer see Esc twice";
-/// What the windows show once the hooks are lost, and keep showing: Drive
-/// stays stopped and Resume does nothing.
+/// What the windows show once the hooks are lost for good (their thread
+/// ended, or they could not be put back), and keep showing: Drive stays
+/// stopped and Resume does nothing.
 pub const HOOKS_LOST_FATAL: &str =
     "Freefall can no longer see Esc twice, so Drive stays stopped. Quit Freefall and start it again.";
+/// Why Drive is still stopped once the app put the input hooks back.
+pub const HOOKS_BACK: &str = "Freefall put its input hooks back";
+/// The status line once the app put the input hooks back: Drive stays
+/// stopped until the user's Resume, as after Esc twice.
+pub const HOOKS_BACK_STATUS: &str = "Freefall put its input hooks back. Check that Esc twice works, then click Resume.";
 
 /// A session event as the app logs and shows it: while the input hooks are
-/// lost, a stop is theirs (the monitor reports the loss on every poll).
+/// lost, a stop is theirs (the monitor reports the loss on every poll), and
+/// once the app put them back, the stop says so.
 pub fn shown_event(e: AppEvent, hooks_lost: bool) -> AppEvent {
     match e {
-        AppEvent::Stopped { .. } if hooks_lost => AppEvent::Stopped {
+        AppEvent::Stopped { reason } if hooks_lost || reason == reasons::MONITOR_LOST => AppEvent::Stopped {
             reason: HOOKS_LOST.into(),
+        },
+        AppEvent::Stopped { reason } if reason == reasons::MONITOR_RESTORED => AppEvent::Stopped {
+            reason: HOOKS_BACK.into(),
         },
         e => e,
     }
@@ -699,11 +713,12 @@ pub fn shown_event(e: AppEvent, hooks_lost: bool) -> AppEvent {
 /// What the app passes on from the input monitor to the session. While
 /// the input hooks are lost, the monitor reports the loss on every poll
 /// (`win::monitor`, a `UserEventKind::MonitorLost`). That report always
-/// goes on: the session stops for good on the first one and refuses Resume
-/// itself, also when it was stopped already, and once told it takes the
-/// next ones as no news, so the brain hears one stop, not ten a second.
-/// Anything else the monitor still had is held back once it is stopped.
-/// `stopped`: the session's last word was Stopped, not Resumed.
+/// goes on: the session stops on the first one and refuses Resume itself
+/// until the app puts the hooks back, also when it was stopped already, and
+/// once told it takes the next ones as no news, so the brain hears one
+/// stop, not ten a second. Anything else the monitor still had is held
+/// back once it is stopped. `stopped`: the session's last word was
+/// Stopped, not Resumed.
 pub fn passed_on(mut events: Vec<UserEvent>, hooks_lost: bool, stopped: bool) -> Vec<UserEvent> {
     if hooks_lost && stopped {
         events.retain(|e| e.kind == UserEventKind::MonitorLost);
@@ -711,21 +726,123 @@ pub fn passed_on(mut events: Vec<UserEvent>, hooks_lost: bool, stopped: bool) ->
     events
 }
 
-/// Tells the windows once that the input hooks are lost.
+/// What the app does about its input hooks at a poll of the monitor
+/// ([`LossNotice::step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LossStep {
+    /// They work: the monitor's events go on to the session.
+    Pass,
+    /// Lost: the session hears it and stops as on Esc twice (questions
+    /// denied, keys let go).
+    Report,
+    /// Their heartbeat stopped and the session stopped on it: drop the
+    /// monitor and start a new one, then tell the session they are back
+    /// ([`LossNotice::restored`]), or give up ([`LossNotice::failed`]).
+    Reinstall,
+    /// Lost for good: Drive stays stopped, and the session keeps hearing
+    /// the loss, until Freefall starts again. Why, the first time only: the
+    /// windows hear it then.
+    Fatal(Option<GiveUp>),
+}
+
+/// Why the app gave up on its input hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiveUp {
+    /// The hook thread's loop ended unasked.
+    ThreadEnded,
+    /// A new monitor could not start.
+    CannotStart,
+    /// Lost again after [`MAX_REINSTALLS`] reinstalls within
+    /// [`REINSTALL_WINDOW_S`]: the PC is too busy to keep them.
+    TooOften,
+}
+
+impl GiveUp {
+    /// The log's line for it.
+    pub fn line(self) -> String {
+        match self {
+            GiveUp::ThreadEnded => "input hooks lost: their thread ended, Drive stays stopped".into(),
+            GiveUp::CannotStart => "input hooks lost: they could not be put back, Drive stays stopped".into(),
+            GiveUp::TooOften => format!(
+                "input hooks lost again after {MAX_REINSTALLS} reinstalls within {} minutes, Drive stays stopped",
+                REINSTALL_WINDOW_S / 60.0
+            ),
+        }
+    }
+}
+
+/// Tells the windows about lost input hooks, and decides when the app puts
+/// them back: only after a heartbeat loss ([`Loss::Heartbeat`]: Windows
+/// removed a hook on a busy PC, or a program swallowed the agent's last
+/// presses), once the session heard the loss and stopped on it (questions
+/// denied, keys let go), and [`MAX_REINSTALLS`] times within
+/// [`REINSTALL_WINDOW_S`] at most. Back, the session still waits for the
+/// user's Resume. When the hook thread ended, a new monitor could not
+/// start, or they were put back that often already, Drive stays stopped
+/// until Freefall starts again.
 #[derive(Debug, Default)]
 pub struct LossNotice {
-    told: bool,
+    /// The session heard of the loss at hand.
+    reported: bool,
+    reinstalls: Reinstalls,
+    gave_up: bool,
+    /// Put back, and the user has not resumed since: the status line asks
+    /// for Resume.
+    asks_resume: bool,
 }
 
 impl LossNotice {
-    /// [`HOOKS_LOST_FATAL`] the first time the hooks are seen lost; None
-    /// after that, and while they work.
-    pub fn check(&mut self, lost: bool) -> Option<&'static str> {
-        if !lost || self.told {
-            return None;
+    /// The step at a poll. `loss`: why the hooks are lost, if they are
+    /// (`win::monitor::loss`); `stopped`: the session's last word was
+    /// Stopped; `now`: the monitor's clock (s).
+    pub fn step(&mut self, loss: Option<Loss>, stopped: bool, now: f64) -> LossStep {
+        if self.gave_up {
+            return LossStep::Fatal(None);
         }
-        self.told = true;
-        Some(HOOKS_LOST_FATAL)
+        match loss {
+            None => {
+                self.reported = false;
+                LossStep::Pass
+            }
+            Some(Loss::Thread) => self.give_up(GiveUp::ThreadEnded),
+            Some(Loss::Heartbeat) => {
+                if !(self.reported && stopped) {
+                    self.reported = true;
+                    LossStep::Report
+                } else if self.reinstalls.allow(now) {
+                    LossStep::Reinstall
+                } else {
+                    self.give_up(GiveUp::TooOften)
+                }
+            }
+        }
+    }
+
+    /// The new monitor has its hooks in place: the session hears they are
+    /// back, and stays stopped until the user resumes.
+    pub fn restored(&mut self) {
+        self.reported = false;
+        self.asks_resume = true;
+    }
+
+    /// The new monitor could not start: lost for good.
+    pub fn failed(&mut self) -> LossStep {
+        self.give_up(GiveUp::CannotStart)
+    }
+
+    /// True once, when the user resumed after the hooks were put back: the
+    /// status line no longer asks for Resume.
+    pub fn resumed(&mut self, stopped: bool) -> bool {
+        let resumed = self.asks_resume && !stopped;
+        if resumed {
+            self.asks_resume = false;
+        }
+        resumed
+    }
+
+    fn give_up(&mut self, why: GiveUp) -> LossStep {
+        let first = !std::mem::replace(&mut self.gave_up, true);
+        LossStep::Fatal(first.then_some(why))
     }
 }
 
@@ -1109,20 +1226,64 @@ mod drive {
         }
         // Esc twice, and the user's own input taking over, from here on.
         let watch = Monitor::start().map_err(|e| format!("Freefall cannot watch for Esc twice: {e}"))?;
+        let mut watch = Some(watch);
         let (lost_updates, lost_log) = (links.updates.clone(), log.clone());
         let mut notice = LossNotice::default();
         // The session's stop as its events tell it (Stopped, Resumed).
         let stopped = Rc::new(Cell::new(false));
         let seen_stopped = stopped.clone();
         client.set_user_monitor(Box::new(move || {
-            let lost = monitor::hooks_lost();
-            // The hooks are gone: the monitor reports the loss on every poll
-            // from now on, and the windows say why once.
-            if let Some(message) = notice.check(lost) {
-                lost_log.line("input hooks lost: Esc twice can no longer be seen, Drive stays stopped");
-                let _ = lost_updates.send(UiUpdate::Fatal(message.into()));
+            use super::LossStep;
+            let (t, is_stopped) = (monitor::clock(), seen_stopped.get());
+            let show = |update: UiUpdate| {
+                let _ = lost_updates.send(update);
+            };
+            // Lost for good: the windows say why once.
+            let give_up = |step: LossStep| {
+                if let LossStep::Fatal(Some(why)) = step {
+                    lost_log.line(&why.line());
+                    show(UiUpdate::Fatal(super::HOOKS_LOST_FATAL.into()));
+                }
+            };
+            match notice.step(monitor::loss(), is_stopped, t) {
+                LossStep::Pass => {
+                    if notice.resumed(is_stopped) {
+                        show(UiUpdate::Status(READY.into()));
+                    }
+                    passed_on(drained(watch.as_ref(), t), false, is_stopped)
+                }
+                // The monitor reports the loss on every poll while it lasts;
+                // the session's stop is logged as its event.
+                LossStep::Report => passed_on(drained(watch.as_ref(), t), true, is_stopped),
+                LossStep::Reinstall => {
+                    // The old monitor goes first, one per process: its own
+                    // thread takes its hooks off, and the new monitor's
+                    // thread puts new ones in.
+                    drop(watch.take());
+                    match Monitor::start() {
+                        Ok(fresh) => {
+                            watch = Some(fresh);
+                            notice.restored();
+                            lost_log.line(
+                                "input hooks put back after the agent's presses stopped coming back through them: \
+                                 Drive stays stopped until the user resumes",
+                            );
+                            show(UiUpdate::Status(super::HOOKS_BACK_STATUS.into()));
+                            // Only this path tells the session; it stays stopped.
+                            vec![super::UserEvent::monitor_restored(t)]
+                        }
+                        Err(e) => {
+                            lost_log.line(&format!("input hooks not put back: {e}"));
+                            give_up(notice.failed());
+                            crate::hooks::hooks_lost(t).to_vec()
+                        }
+                    }
+                }
+                step @ LossStep::Fatal(_) => {
+                    give_up(step);
+                    passed_on(drained(watch.as_ref(), t), true, is_stopped)
+                }
             }
-            passed_on(watch.drain(), lost, seen_stopped.get())
         }));
         show(UiUpdate::Status(READY.into()));
         log.line("serving");
@@ -1159,6 +1320,16 @@ mod drive {
             }
             Ok(AppExit::BrainClosed(why)) => Err(format!("The brain closed the session: {why}")),
             Err(e) => Err(format!("Freefall's session failed: {e}")),
+        }
+    }
+
+    /// What the input monitor saw since the last poll, with the loss while
+    /// the hooks are lost; only the loss once no monitor runs (a new one
+    /// could not start).
+    fn drained(watch: Option<&Monitor>, t: f64) -> Vec<super::UserEvent> {
+        match watch {
+            Some(watch) => watch.drain(),
+            None => crate::hooks::hooks_lost(t).to_vec(),
         }
     }
 
@@ -1608,6 +1779,45 @@ mod drive {
             drop(to_commands);
             assert!(join_within(thread, Duration::from_secs(5)));
             assert!(from_commands.try_recv().is_err(), "nothing else reached the session");
+        }
+
+        #[test]
+        fn a_resume_reaches_the_session_once_the_hooks_are_back() {
+            // rr2-heartbeat-latch-permanent: the commands thread asks at each
+            // Resume, so the user's click goes on once the app put the
+            // hooks back (the session itself still refuses it until it
+            // heard they are back).
+            static LOST: AtomicBool = AtomicBool::new(true);
+            let (to_commands, from_windows) = channel();
+            let (to_session, from_commands) = channel();
+            let holds = Arc::new(Holds::default());
+            let lost = || LOST.load(Ordering::SeqCst);
+            let thread = spawn_commands(from_windows, to_session, holds, AppLog::default(), lost).unwrap();
+            let wait = Duration::from_secs(5);
+            to_commands.send(UiCommand::Resume).unwrap();
+            to_commands.send(UiCommand::Stop).unwrap();
+            assert_eq!(
+                from_commands.recv_timeout(wait).unwrap(),
+                AppCommand::Stop,
+                "lost: dropped"
+            );
+            LOST.store(false, Ordering::SeqCst);
+            to_commands.send(UiCommand::Resume).unwrap();
+            assert_eq!(from_commands.recv_timeout(wait).unwrap(), AppCommand::Resume, "back");
+            drop(to_commands);
+            assert!(join_within(thread, wait));
+        }
+
+        #[test]
+        fn the_status_window_shows_the_hooks_back_line_whole() {
+            // rr2-heartbeat-latch-permanent: the status line after a
+            // reinstall, and the stop's reason on the pill.
+            use super::super::{HOOKS_BACK, HOOKS_BACK_STATUS};
+            assert!(ui::status_fits(HOOKS_BACK_STATUS), "{HOOKS_BACK_STATUS}");
+            assert_eq!(
+                ui::pill_text(HOOKS_BACK, true),
+                "Freefall Drive stopped - Freefall put its input hooks back"
+            );
         }
 
         #[test]
@@ -2200,12 +2410,182 @@ mod tests {
             "event: resumed",
             "only stops change"
         );
-        // The windows hear it once, and only once the hooks are lost.
-        let mut notice = LossNotice::default();
-        assert_eq!(notice.check(false), None);
-        assert_eq!(notice.check(true), Some(HOOKS_LOST_FATAL));
-        assert_eq!(notice.check(true), None);
+        // The session's own words for a lost monitor and one put back.
+        let stopped = |why: &str| AppEvent::Stopped { reason: why.into() };
+        assert_eq!(shown_event(stopped(reasons::MONITOR_LOST), false), stopped(HOOKS_LOST));
+        assert_eq!(
+            shown_event(stopped(reasons::MONITOR_RESTORED), false),
+            stopped(HOOKS_BACK)
+        );
+        assert_eq!(
+            shown_event(stopped(reasons::MONITOR_RESTORED), true),
+            stopped(HOOKS_LOST),
+            "lost again meanwhile"
+        );
         assert!(HOOKS_LOST_FATAL.contains("Quit Freefall and start it again"));
+        assert_eq!(
+            HOOKS_BACK_STATUS,
+            "Freefall put its input hooks back. Check that Esc twice works, then click Resume."
+        );
+    }
+
+    #[test]
+    fn the_app_puts_the_hooks_back_only_after_a_heartbeat_loss_the_session_stopped_on() {
+        // rr2-heartbeat-latch-permanent: what the app's monitor path does at
+        // each poll.
+        let mut n = LossNotice::default();
+        assert_eq!(n.step(None, false, 1.0), LossStep::Pass);
+        assert_eq!(n.step(Some(Loss::Heartbeat), false, 2.0), LossStep::Report);
+        assert_eq!(
+            n.step(Some(Loss::Heartbeat), false, 2.1),
+            LossStep::Report,
+            "not stopped yet: reported again, never put back"
+        );
+        assert_eq!(n.step(Some(Loss::Heartbeat), true, 2.2), LossStep::Reinstall);
+        n.restored();
+        assert_eq!(n.step(None, true, 2.3), LossStep::Pass);
+        assert!(!n.resumed(true), "still stopped: the status line asks for Resume");
+        assert!(n.resumed(false), "the user resumed");
+        assert!(!n.resumed(false), "once");
+        // Stopped already (Esc twice) when the heartbeat stopped: the
+        // session hears the loss first all the same.
+        assert_eq!(n.step(Some(Loss::Heartbeat), true, 3.0), LossStep::Report);
+        assert_eq!(n.step(Some(Loss::Heartbeat), true, 3.1), LossStep::Reinstall);
+        n.restored();
+        assert_eq!(n.step(None, true, 3.2), LossStep::Pass);
+
+        // A new monitor that cannot start: for good, and said once.
+        let mut n = LossNotice::default();
+        assert_eq!(n.step(Some(Loss::Heartbeat), false, 1.0), LossStep::Report);
+        assert_eq!(n.step(Some(Loss::Heartbeat), true, 1.1), LossStep::Reinstall);
+        assert_eq!(n.failed(), LossStep::Fatal(Some(GiveUp::CannotStart)));
+        assert_eq!(n.step(Some(Loss::Heartbeat), true, 1.2), LossStep::Fatal(None));
+        assert_eq!(n.step(None, true, 1.3), LossStep::Fatal(None), "for good");
+
+        // The hook thread ended: for good at once, never put back.
+        let mut n = LossNotice::default();
+        assert_eq!(
+            n.step(Some(Loss::Thread), false, 1.0),
+            LossStep::Fatal(Some(GiveUp::ThreadEnded))
+        );
+        assert_eq!(n.step(Some(Loss::Thread), true, 1.1), LossStep::Fatal(None));
+        let mut n = LossNotice::default();
+        assert_eq!(n.step(Some(Loss::Heartbeat), false, 1.0), LossStep::Report);
+        assert_eq!(
+            n.step(Some(Loss::Thread), true, 1.1),
+            LossStep::Fatal(Some(GiveUp::ThreadEnded)),
+            "the thread ended meanwhile"
+        );
+
+        // Three reinstalls within ten minutes at most, then for good.
+        let mut n = LossNotice::default();
+        for k in 0..MAX_REINSTALLS {
+            let t = 10.0 + 120.0 * k as f64;
+            assert_eq!(n.step(Some(Loss::Heartbeat), false, t), LossStep::Report);
+            assert_eq!(n.step(Some(Loss::Heartbeat), true, t + 0.1), LossStep::Reinstall, "{k}");
+            n.restored();
+            assert_eq!(n.step(None, true, t + 0.2), LossStep::Pass);
+        }
+        assert_eq!(n.step(Some(Loss::Heartbeat), false, 500.0), LossStep::Report);
+        assert_eq!(
+            n.step(Some(Loss::Heartbeat), true, 500.1),
+            LossStep::Fatal(Some(GiveUp::TooOften))
+        );
+        assert_eq!(n.step(None, true, 900.0), LossStep::Fatal(None));
+        assert_eq!(
+            GiveUp::TooOften.line(),
+            "input hooks lost again after 3 reinstalls within 10 minutes, Drive stays stopped"
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_loss_puts_the_hooks_back_and_only_the_users_resume_lifts_the_stop() {
+        use crate::hooks::Loss;
+        use freefall_client_core::safety::Decision;
+        // rr2-heartbeat-latch-permanent: the app's wiring (`drive::session`)
+        // with a monitor whose heartbeat stops four times in a few minutes,
+        // and new monitors that start. The session stops on each loss, the
+        // hooks go back three times, and Resume lifts the stop only once
+        // they are back; the fourth loss is for good.
+        let (mut c, mut brain) = fake_drive_session();
+        let stopped = Rc::new(Cell::new(false));
+        let seen = stopped.clone();
+        let loss = Rc::new(Cell::new(None::<Loss>));
+        let hooks = loss.clone();
+        let steps = Rc::new(RefCell::new(Vec::new()));
+        let taken = steps.clone();
+        let mut notice = LossNotice::default();
+        let mut t = 100.0;
+        c.set_user_monitor(Box::new(move || {
+            t += 0.1;
+            let step = notice.step(hooks.get(), seen.get(), t);
+            taken.borrow_mut().push(step);
+            match step {
+                LossStep::Pass => passed_on(Vec::new(), false, seen.get()),
+                LossStep::Report | LossStep::Fatal(_) => {
+                    passed_on(crate::hooks::hooks_lost(t).to_vec(), true, seen.get())
+                }
+                LossStep::Reinstall => {
+                    // A new monitor with its hooks in place.
+                    hooks.set(None);
+                    notice.restored();
+                    vec![UserEvent::monitor_restored(t)]
+                }
+            }
+        }));
+        let events = |c: &mut freefall_client_core::Client<transport::MemTransport>| {
+            let events: Vec<AppEvent> = c
+                .take_app_events()
+                .into_iter()
+                .map(|e| shown_event(e, loss.get().is_some()))
+                .collect();
+            for e in &events {
+                match e {
+                    AppEvent::Stopped { .. } => stopped.set(true),
+                    AppEvent::Resumed => stopped.set(false),
+                    _ => {}
+                }
+            }
+            events
+        };
+        let shown = |why: &str| AppEvent::Stopped { reason: why.into() };
+        let _ = events(&mut c);
+        let _ = heard(&mut brain, "computer.input.nack");
+        for round in 1..=MAX_REINSTALLS {
+            assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "round {round}: hooks fine");
+            loss.set(Some(Loss::Heartbeat));
+            assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+            assert_eq!(events(&mut c), [shown(HOOKS_LOST)]);
+            assert_eq!(heard(&mut brain, "computer.input.nack"), 1);
+            assert!(!c.resume_input(), "lost: Resume is refused");
+            assert_eq!(events(&mut c), [shown(HOOKS_LOST)]);
+            // Put back: still stopped, and the brain hears nothing.
+            assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+            assert_eq!(events(&mut c), [shown(HOOKS_BACK)]);
+            assert!(c.stopped() && !c.input_monitor_lost());
+            assert_eq!(heard(&mut brain, "computer.input.nack"), 0);
+            assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+            assert!(c.stopped(), "only the user's Resume lifts it");
+            // The user's Resume.
+            assert!(c.resume_input());
+            assert_eq!(events(&mut c), [AppEvent::Resumed]);
+        }
+        assert_eq!(
+            steps.borrow().iter().filter(|s| **s == LossStep::Reinstall).count(),
+            MAX_REINSTALLS
+        );
+        // The fourth loss within ten minutes is for good.
+        loss.set(Some(Loss::Heartbeat));
+        assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+        assert_eq!(events(&mut c), [shown(HOOKS_LOST)]);
+        assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+        assert_eq!(steps.borrow().last(), Some(&LossStep::Fatal(Some(GiveUp::TooOften))));
+        for _ in 0..3 {
+            assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+        }
+        assert!(events(&mut c).is_empty());
+        assert!(!c.resume_input());
+        assert!(c.stopped() && c.input_monitor_lost());
     }
 
     #[test]

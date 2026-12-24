@@ -28,8 +28,8 @@ pub use crate::session::{AppEvent, PendingConfirm};
 pub enum AppCommand {
     /// The Stop button: what Esc twice does.
     Stop,
-    /// Resume after Esc twice or Stop. Refused once the user-input monitor
-    /// is lost: the UI hears [`AppEvent::Stopped`] with
+    /// Resume after Esc twice or Stop. Refused while the user-input monitor
+    /// is lost, until it is back: the UI hears [`AppEvent::Stopped`] with
     /// [`reasons::MONITOR_LOST`] again instead of [`AppEvent::Resumed`].
     Resume,
     /// The user's answer to a confirmation ([`AppEvent::Confirm`]).
