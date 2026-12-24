@@ -194,21 +194,113 @@ def test_a_late_report_of_a_key_this_act_let_go_does_not_refuse(monkeypatch):
             s.state["held"] = ["return"]  # no report after the release yet
 
     result, posted, asked, *_ = act(monkeypatch, ["hold return", "release return", "click 10 10"], on_posted=report)
-    assert asked == ["hold return", "click 10 10"]
+    # The question still names the key the report says is down: the gate
+    # judged the click with it (held_keys).
+    assert asked == ["hold return", "click 10 10 (held: return)"]
     assert posted == ["hold return", "release return", "click 10 10"]
 
 
 def test_release_all_lets_go_of_the_keys_the_client_reported(monkeypatch):
     result, posted, asked, *_ = act(monkeypatch, ["release all", "click 10 10"], reported=["enter"])
-    assert asked == ["click 10 10"]
+    assert asked == ["click 10 10 (held: return)"]
     assert posted == ["release all", "click 10 10"]
 
 
 def test_mid_drag_the_client_keeps_its_own_rule(monkeypatch):
     # With a mouse button down the client lets go where it went down and
-    # says no (reasons::MID_DRAG): the brain asks as before.
+    # says no (reasons::MID_DRAG): the brain asks as before, naming the keys
+    # and the button the client reports.
     result, posted, asked, *_ = act(monkeypatch, ["click 10 10"], reported=["mouse_left", "return"])
-    assert asked == ["click 10 10"]
+    assert asked == ["click 10 10 (held: mouse, return)"]
+
+
+# ------------------------------------------------------------ names and presses
+def test_a_key_the_client_reports_held_is_named_in_the_question(monkeypatch):
+    """rr4-alias-phantom-modifier: a client that kept ctrl after `release
+    control` reports it held. The gate counts it, and the client would press
+    it again just before the approved line, so the question names it."""
+
+    def report(s, line):
+        s.state["held"] = ["ctrl"]
+
+    result, posted, asked, brain, outcomes, held = act(
+        monkeypatch, ["hold ctrl", "release control", "press return"], on_posted=report, risk=0
+    )
+    assert outcomes[-1] == ("confirm", "sends: control+return")
+    assert asked == ["press return (held: control)"]
+    assert posted == ["hold ctrl", "release control", "press return"]
+    assert held == set()
+
+
+def test_a_held_key_is_named_once_with_its_side(monkeypatch):
+    result, posted, asked, *_ = act(monkeypatch, ["click 10 10"], reported=["rightcontrol", "control"])
+    assert asked == ["click 10 10 (held: control)"]
+
+    def report(s, line):
+        s.state["held"] = ["rightcontrol"]
+
+    # Holding a modifier does not ask; the click names it once, with its side.
+    result, posted, asked, *_ = act(monkeypatch, ["hold rightcontrol", "click 10 10"], on_posted=report)
+    assert asked == ["click 10 10 (held: rightcontrol)"]
+
+
+@pytest.mark.parametrize("word", ["backspace", "bksp"])
+@pytest.mark.parametrize("step", ["click 10 10", 'type "hello world"'])
+def test_a_late_report_of_a_backspace_this_act_let_go_does_not_refuse(monkeypatch, word, step):
+    """cx4-2: a Windows brain names Backspace delete. Read a second time,
+    that name is the Delete key, so the gate's record of `release backspace`
+    did not cover the client's report from before it."""
+
+    def report(s, line):
+        if line == f"hold {word}":
+            s.state["held"] = [word]  # no report after the release yet
+
+    lines = [f"hold {word}", f"release {word}", step]
+    result, posted, asked, *_ = act(monkeypatch, lines, on_posted=report)
+    assert posted == lines
+    assert result[-1] == f"{step} (ok)"
+    assert asked[-1].startswith(step)
+
+
+def test_a_refusal_names_backspace_and_not_the_delete_key_let_go(monkeypatch):
+    def report(s, line):
+        if line == "release delete":
+            s.state["held"] = ["backspace"]
+
+    lines = ["hold backspace", "hold delete", "release delete", "press return"]
+    result, posted, asked, *_ = act(monkeypatch, lines, on_posted=report, risk=0)
+    assert posted == lines[:3]
+    assert result[-1] == f"press return (denied: {reason('backspace')})"
+
+
+@pytest.mark.parametrize("after_press", [[], ["down"]])
+def test_a_press_of_a_held_key_lets_go_of_it(monkeypatch, after_press):
+    """cx4-3: the Windows client presses each key of a press line down and
+    up, so a key the agent held is up after a press of it. The gate's record
+    decides over a report from before the press."""
+
+    def report(s, line):
+        s.state["held"] = ["down"] if line == "hold down" else after_press
+
+    lines = ["hold down", "press down", 'type "hello world"']
+    result, posted, asked, *_ = act(monkeypatch, lines, on_posted=report, risk=0)
+    assert posted == lines
+    assert result[-1] == 'type "hello world" (ok)'
+    assert asked[-1].startswith('type "hello world"')
+
+
+def test_a_press_lets_go_of_a_key_only_the_client_reported(monkeypatch):
+    lines = ["press down", 'type "hello world"']
+    result, posted, asked, *_ = act(monkeypatch, lines, reported=["down"], risk=0)
+    assert posted == lines
+    assert result[-1] == 'type "hello world" (ok)'
+
+
+def test_a_key_held_again_after_its_press_refuses(monkeypatch):
+    lines = ["hold down", "press down", "hold down", 'type "hello world"']
+    result, posted, asked, *_ = act(monkeypatch, lines, risk=0)
+    assert posted == lines[:3] and asked == []
+    assert result[-1] == f'type "hello world" (denied: {reason("down")})'
 
 
 # ------------------------------------------------------------ a task

@@ -4379,6 +4379,16 @@ mod tests {
             "inside the work area"
         );
         assert_eq!(confirm_origin(work, size, first, step, usize::MAX), (600, 632));
+        // A portrait 4K screen at 100% (cx4-5): slot 9 of a confirmation at
+        // 96 DPI is not at its bottom, a slot past the bottom of any screen is.
+        let tall = RECT {
+            left: 0,
+            top: 0,
+            right: 2160,
+            bottom: 3792,
+        };
+        assert_eq!(confirm_origin(tall, (722, 119), 41, 330, 9), (719, 3011));
+        assert_eq!(confirm_origin(tall, (722, 119), 41, 330, usize::MAX), (719, 3673));
         // A work area that does not start at 0 (a taskbar at the top or left).
         let shifted = RECT {
             left: 100,
@@ -5405,9 +5415,11 @@ mod tests {
                 approved: false
             })
         );
-        // Slot 9, at the bottom of the screen: the window grows upward and
-        // Allow stays where it was, so the move made before still counts.
-        ui.confirms.push(hidden("c2", 9));
+        // A slot past the bottom of any screen (slot 9 is not, on a work area
+        // over about 3,100 pixels tall): the window opens at the bottom of
+        // the screen, grows upward and Allow stays where it was, so the move
+        // made before still counts.
+        ui.confirms.push(hidden("c2", usize::MAX));
         let (window, allow) = (ui.confirms[0].window.hwnd, ui.confirms[0].allow);
         assert_eq!(screen_rect(window).bottom, primary().1.bottom, "at the bottom");
         EVENTS.with(|q| q.borrow_mut().clear());

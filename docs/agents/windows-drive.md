@@ -150,6 +150,11 @@ These timings came from a Windows 11 ARM64 desktop at 200% scaling.
   `type` line's text quoted with these escapes, however the line was
   written: an unquoted `type C:\temp` (a backslash and a t) shows as
   `type "C:\\temp"`.
+- Names of one key are one key: `hold ctrl` then `release control` lets
+  go of Ctrl, and so do `alt` and `option`, `win` and `cmd`, `enter` and
+  `return`, `esc` and `escape`, `del` and `delete`, and `bksp` and
+  `backspace`. A `press` of a key the agent holds lets go of it too: after
+  `hold down` then `press down`, nothing is held.
 - `press delete` or `press del` presses the Delete key (it deletes the
   next character, or the selected file in Explorer); `press backspace` or
   `press bksp` presses Backspace. `press shift+delete` deletes past the

@@ -15,7 +15,10 @@
 //! Key names mean what the brain reads them as on Windows (`normalize_key` in
 //! `src/freefall/act/keys.py`): `delete` and `del` are the Delete key, like
 //! `forwarddelete`, and `backspace` and `bksp` are Backspace. The Linux client
-//! keeps the macOS names on purpose: `delete` is Backspace there.
+//! keeps the macOS names on purpose: `delete` is Backspace there. What the
+//! agent holds goes by one name per key ([`canonical_key`]), since the brain
+//! takes `ctrl` and `control` for one key: `hold ctrl` then `release control`
+//! lets go of Ctrl.
 //!
 //! When Freefall lets go of a held Alt or Win key on its own (a stop, a
 //! question), the mask key goes down and up first ([`mask_lone_taps`]), so
@@ -143,6 +146,38 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
         (Some(c), None) if c.is_ascii_alphanumeric() => Ok(Vk::Code(c.to_ascii_uppercase() as u16)),
         (Some(c), None) => Ok(Vk::NeedsLayout(c)),
         _ => Err(format!("unsupported Windows key: {key}")),
+    }
+}
+
+/// One name per key: a name in [`NAMED`] becomes the first name there with
+/// the same virtual key (`ctrl` is `control`, `alt` is `option`, `win` is
+/// `cmd`, `enter` is `return`, `esc` is `escape`, `bksp` is `backspace`,
+/// `del` and `forwarddelete` are `delete`), and any other name is only
+/// lowercased. The brain and its gate take each of these pairs for one key,
+/// and `Held` lets go of a key only under the name it went down with:
+/// without one name, `hold ctrl` then `release control` would let go of Ctrl
+/// in Windows but keep it in `held`, where a question parks it and presses
+/// it again before the step the user approves. The virtual key and the
+/// extended flag are the same under either name.
+pub fn canonical_key(name: &str) -> String {
+    let k = name.to_ascii_lowercase();
+    NAMED
+        .iter()
+        .find(|(n, _)| *n == k)
+        .and_then(|(_, vk)| NAMED.iter().find(|(_, v)| v == vk))
+        .map_or(k, |(n, _)| (*n).to_string())
+}
+
+/// `e` with its key, if any, named by [`canonical_key`].
+fn with_canonical_key(e: &PlannedEvent) -> PlannedEvent {
+    match e {
+        PlannedEvent::KeyDown { key } => PlannedEvent::KeyDown {
+            key: canonical_key(key),
+        },
+        PlannedEvent::KeyUp { key } => PlannedEvent::KeyUp {
+            key: canonical_key(key),
+        },
+        other => other.clone(),
     }
 }
 
@@ -502,7 +537,8 @@ pub fn require_reachable(
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
 /// SendInput batches split at sleeps. `send` returns how many records
-/// Windows accepted. `held` follows each event whose records all went out.
+/// Windows accepted. `held` follows each event whose records all went out,
+/// each key under one name ([`canonical_key`]).
 /// When Windows cuts a batch short (UIPI, a secure desktop), it lets go of
 /// everything the agent holds, including a key left down in the middle of
 /// an event (a Unicode character), and returns an error. Typed text goes one
@@ -521,7 +557,10 @@ pub fn drive(
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (paced, gaps) = pace_typing(events);
+    // One name per key, so a release under another name than the hold
+    // (`release control` after `hold ctrl`) lets go of it in `held` too.
+    let named: Vec<PlannedEvent> = events.iter().map(with_canonical_key).collect();
+    let (paced, gaps) = pace_typing(&named);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
@@ -2127,6 +2166,100 @@ mod tests {
         for (name, vk) in NAMED {
             assert_eq!(is_extended(name), EXTENDED_VKS.contains(vk), "{name} {vk:#x}");
         }
+    }
+
+    #[test]
+    fn each_key_goes_by_one_name_that_presses_the_same_key() {
+        // rr4-alias-phantom-modifier: the names the brain takes for one key
+        // become one name, which goes out as the same key.
+        use freefall_client_core::plan::is_modifier;
+        for (name, one) in [
+            ("ctrl", "control"),
+            ("CTRL", "control"),
+            ("alt", "option"),
+            ("win", "cmd"),
+            ("enter", "return"),
+            ("esc", "escape"),
+            ("bksp", "backspace"),
+            ("del", "delete"),
+            ("forwarddelete", "delete"),
+            ("Delete", "delete"),
+            ("rightcontrol", "rightcontrol"),
+            ("A", "a"),
+            ("F4", "f4"),
+            (";", ";"),
+            ("hyper", "hyper"),
+        ] {
+            assert_eq!(canonical_key(name), one, "{name}");
+        }
+        for (name, vk) in NAMED {
+            let one = canonical_key(name);
+            assert_eq!(canonical_key(&one), one, "{name}");
+            assert_eq!(virtual_key(&one), Ok(Vk::Code(*vk)), "{name}");
+            assert_eq!(is_extended(&one), is_extended(name), "{name}");
+            // A question parks every held key and presses again only the
+            // modifiers (session.rs press_again): each one keeps its kind.
+            assert_eq!(is_modifier(&one), MODIFIER_VKS.contains(vk), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_key_held_under_one_name_is_let_go_under_another() {
+        // rr4-alias-phantom-modifier: after `hold ctrl` then `release
+        // control`, Windows had Ctrl up but `held` still listed ctrl. The app
+        // reported it held, the next question parked it, and after Allow it
+        // went down again before the approved line.
+        let (ext, up) = (KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP);
+        let post = |e: PlannedEvent, held: &mut Held, sent: &mut Vec<Record>| {
+            drive(
+                &[e],
+                SCREEN,
+                &no_layout,
+                held,
+                &mut |b| {
+                    sent.extend_from_slice(b);
+                    b.len()
+                },
+                &mut |_| {},
+                &mut |_, _| Ok(()),
+            )
+            .unwrap()
+        };
+        for (hold, release, vk, flags) in [
+            ("ctrl", "control", 0xA2, 0),
+            ("control", "ctrl", 0xA2, 0),
+            ("alt", "option", 0xA4, 0),
+            ("win", "cmd", 0x5B, ext),
+            ("delete", "del", VK_DELETE, ext),
+            ("del", "forwarddelete", VK_DELETE, ext),
+            ("forwarddelete", "delete", VK_DELETE, ext),
+            ("bksp", "backspace", VK_BACK, 0),
+            ("backspace", "bksp", VK_BACK, 0),
+            ("enter", "return", VK_RETURN, 0),
+            ("return", "enter", VK_RETURN, 0),
+            ("esc", "escape", 0x1B, 0),
+        ] {
+            let (mut held, mut sent) = (Held::default(), Vec::new());
+            post(PlannedEvent::KeyDown { key: hold.into() }, &mut held, &mut sent);
+            assert_eq!(held.names(), [canonical_key(hold)], "hold {hold}");
+            post(PlannedEvent::KeyUp { key: release.into() }, &mut held, &mut sent);
+            assert!(held.is_empty(), "hold {hold}, release {release}: {:?}", held.names());
+            assert_eq!(
+                sent,
+                [key(vk, flags), key(vk, flags | up)],
+                "hold {hold}, release {release}"
+            );
+        }
+        // Each key is held once, whichever name each line used.
+        let (mut held, mut sent) = (Held::default(), Vec::new());
+        for name in ["ctrl", "control", "Ctrl", "enter", "return"] {
+            post(PlannedEvent::KeyDown { key: name.into() }, &mut held, &mut sent);
+        }
+        assert_eq!(held.names(), ["control", "return"]);
+        assert_eq!(
+            release_records(&held, SCREEN, &no_layout),
+            [key(VK_RETURN, up), key(0xA2, up)]
+        );
     }
 
     #[test]

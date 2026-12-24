@@ -191,12 +191,14 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
-        # For held_names, each key as _reported_name names it: the agent's
-        # word for each key a hold line of this gate put down, the keys its
-        # hold and release lines put down or let go, and whether it let a
-        # `release all` through.
+        # For held_names, each key by the gate's name without its side: the
+        # agent's word for each key a hold line of this gate put down, the
+        # keys its hold, release and press lines put down or let go, the held
+        # keys a press line of it let go of, and whether it let a `release
+        # all` through.
         self.written: dict[str, str] = {}
         self.touched: set[str] = set()
+        self.pressed_up: set[str] = set()
         self.released_all = False
 
     def reported_held(self) -> set[str]:
@@ -225,14 +227,19 @@ class WireGate(SafetyGate):
     def held_names(self) -> list[str]:
         """The keys held now, each named as the agent wrote it where the brain
         knows how: from the hold line this gate let through, else as the
-        client reports it (its own parse of that line, lowercased), else as
-        the gate names it. The gate's record decides every key its own hold
-        and release lines touched: the client reports its keys after it
-        acknowledged the line and sent its next frame, so just after `release
-        return` its last report may still say return. The report adds the
-        keys this gate never touched (a desync), unless the gate let a
-        `release all` through since. From the report only key names count,
-        never other client text; mouse buttons are left out."""
+        client reports it (the Windows client names each key by one name:
+        enter is return), else as the gate names it. The gate's record
+        decides every key its own hold, release and press lines touched: the
+        client reports its keys after it acknowledged the line and sent its
+        next frame, so just after `release return` its last report may still
+        say return. A held key that a press line of this gate named since it
+        went down is up: the Windows client presses each key of the line down
+        and up (plan.rs Line::Press). The report adds the keys this gate never
+        touched (a desync), unless the gate let a `release all` through
+        since. From the report only key names count, never other client text;
+        mouse buttons are left out. The gate's own names only lose their side:
+        normalize_key again would read a Windows brain's name for Backspace,
+        delete, as the Delete key."""
         reported = self.s.state.get("held")
         client = {}
         for name in reported if isinstance(reported, list) else ():
@@ -241,8 +248,9 @@ class WireGate(SafetyGate):
                 client.setdefault(_reported_name(word), word)
         names = {}
         for k in self.held:
-            key = _reported_name(k)
-            names[key] = self.written.get(key) or client.get(key) or k
+            key = _unside(k)
+            if key not in self.pressed_up:
+                names[key] = self.written.get(key) or client.get(key) or k
         if not self.released_all:
             for key, word in client.items():
                 if key not in self.touched:
@@ -259,18 +267,28 @@ class WireGate(SafetyGate):
         return held_key_refusal(self.held_names(), s.mode, s.platform)
 
     def note_keys(self, cmd) -> None:
-        """After a hold or release line was let through: its key is this
-        gate's own to decide (held_names), and a held key keeps the agent's
-        word for it."""
+        """After a hold, release or press line was let through: its keys are
+        this gate's own to decide (held_names), a held key keeps the agent's
+        word for it, and a press lets go of the held keys it names (the
+        Windows client presses each key of the line down and up). The base
+        gate's held set keeps those: that only asks more. The line's keys
+        already have the gate's names, so they only lose their side."""
+        if cmd.verb == "press":
+            pressed = {_unside(k) for k in cmd.args["keys"]}
+            self.touched |= pressed
+            self.pressed_up |= pressed
+            return
         key = cmd.args.get("key")
         if cmd.verb not in ("hold", "release") or key == "mouse":
             return
         if key == "all":
             self.released_all = True
             return
-        self.touched.add(_reported_name(key))
+        name = _unside(key)
+        self.touched.add(name)
         if cmd.verb == "hold":
-            self.written[_reported_name(key)] = written_key(cmd) or key
+            self.pressed_up.discard(name)
+            self.written[name] = written_key(cmd) or key
 
     async def ask(self, cmd, verdict):
         s = self.s
@@ -286,13 +304,20 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{shown_line(cmd)} ({target})" if target else describe_command(cmd)
+        # The keys the gate judged the line with (held_keys): its own record
+        # and the keys the client reports down. A key the client holds goes
+        # down again just before the approved line (session.rs press_again),
+        # so it is named even when the gate's record let go of it, as after
+        # `hold ctrl` then `release control` with a client that kept ctrl.
+        held = set(self.held)
+        held |= self.reported_held() - {_unside(k) for k in held}
         approved = await s.request(
             key,
             "confirm.request",
             60,
             confirm_id=key,
             cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+            summary=what + (" (held: " + ", ".join(sorted(held)) + ")" if held else ""),
             countdown_s=60,
         )
         await s.label("Working")
