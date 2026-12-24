@@ -8,7 +8,12 @@
 //! Linux AppImage's AppRun does. If the brain exits first, or never listens,
 //! the error carries the brain's own output.
 //!
-//! OS-neutral: the tests stand a shell script in for the brain's Python.
+//! The persistent app owns its brain instead ([`ensure_owned`]): it proves a
+//! launcher's brain or starts its own on the asked port, and never shares a
+//! Freefall brain someone else runs or moves to another port.
+//!
+//! OS-neutral: the tests stand a shell script (cmd.exe on Windows) in for
+//! the brain's Python.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
@@ -18,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::owner::{self, Place};
+use freefall_client_core::owner::{self, Listener, Place};
 
 /// How long a brain may take to listen. Its first start can be slow while
 /// Windows scans the files; the Start menu entry waits as long.
@@ -255,6 +260,159 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
     }
 }
 
+/// The persistent app's brain ([`ensure_owned`]). Either way the app holds
+/// the owner token and proves it, so the brain serves it alone and only it
+/// can grant Drive.
+pub enum OwnedBrain {
+    /// The app started the bundled brain with this fresh owner token.
+    /// Dropping the [`StartedBrain`] stops the brain.
+    Started(StartedBrain, String),
+    /// A launcher (the Start menu entry) started the brain at the URL and
+    /// gave its token in `FREEFALL_OWNER_TOKEN`, with `FREEFALL_OWNER_BRAIN`
+    /// set to that URL.
+    FromLauncher(String),
+}
+
+impl OwnedBrain {
+    /// The owner token the brain must prove.
+    pub fn token(&self) -> &str {
+        match self {
+            OwnedBrain::Started(_, token) | OwnedBrain::FromLauncher(token) => token,
+        }
+    }
+}
+
+/// Never the token: a debug print can end up in a log or a report.
+impl std::fmt::Debug for OwnedBrain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OwnedBrain::Started(..) => "OwnedBrain::Started",
+            OwnedBrain::FromLauncher(_) => "OwnedBrain::FromLauncher",
+        })
+    }
+}
+
+/// [`ensure_owned`]'s error when a Freefall brain someone else started (the
+/// Start menu's) already answers at the app's address: its token is out of
+/// reach, so it would refuse the app.
+pub const ANOTHER_BRAIN: &str = "Another Freefall brain is already running (the \"Freefall brain\" window on the \
+     taskbar). Close it, then start Freefall again.";
+
+/// Windows process creation flag: the console program started gets no
+/// console window. A GUI app has no console for the brain to share, so
+/// without it Windows opens one ([`ensure_owned_with_flags`]).
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The bundled brain's Python for the app at `exe`, for a `--check` report
+/// ([`bundled_python`]): None outside an install.
+pub fn bundled_brain_python(exe: &Path) -> Option<PathBuf> {
+    bundled_python(exe)
+}
+
+/// The persistent app's brain, which it must own: only the owner can grant
+/// Drive, and the MCP servers drive the one app connected to the brain they
+/// find. The one-shot client keeps [`ensure`].
+///
+/// - A launcher's brain (`FREEFALL_OWNER_TOKEN`, with `FREEFALL_OWNER_BRAIN`
+///   equal to `url`) is proved with its token while something listens at
+///   `url`.
+/// - Otherwise a Freefall brain already answering at `url` (probed as
+///   [`ensure`] probes) is someone else's: [`ANOTHER_BRAIN`].
+/// - Another program on the port is an error naming the port. The brain
+///   never moves to another one: the MCP servers look for it on that port
+///   only (`~/.freefall/control-8765.json` for the default).
+/// - Otherwise the bundled brain starts on that port with a fresh owner
+///   token, as [`ensure`] starts it (`--only-named-hosted`,
+///   `FREEFALL_EXIT_WITH_APP=1`), and is waited for up to `wait`.
+pub fn ensure_owned(url: &str, exe: &Path, wait: Duration) -> Result<OwnedBrain, String> {
+    ensure_owned_with_flags(url, exe, wait, 0)
+}
+
+/// [`ensure_owned`] with Windows process creation flags for a brain it
+/// starts (0: none; ignored on other systems). A GUI app passes
+/// [`CREATE_NO_WINDOW`], so no console window opens; the brain's output
+/// stays piped and read, as without flags.
+pub fn ensure_owned_with_flags(
+    url: &str,
+    exe: &Path,
+    wait: Duration,
+    creation_flags: u32,
+) -> Result<OwnedBrain, String> {
+    let probe = |a| owner::listener(a, PROBE_WAIT);
+    own_with(url, exe, wait, creation_flags, owner::from_env(url), &probe)
+}
+
+/// [`ensure_owned_with_flags`] with the launcher's token for `url` (None: no
+/// launcher) and the probe of what listens at the brain's address.
+fn own_with(
+    url: &str,
+    exe: &Path,
+    wait: Duration,
+    creation_flags: u32,
+    launcher: Option<String>,
+    probe: &dyn Fn(SocketAddr) -> Listener,
+) -> Result<OwnedBrain, String> {
+    let addr = freefall_client_core::transport::loopback_addr(url)?;
+    if let Some(token) = launcher
+        && listening(addr)
+    {
+        return Ok(OwnedBrain::FromLauncher(token));
+    }
+    match probe(addr) {
+        Listener::Freefall => Err(ANOTHER_BRAIN.into()),
+        Listener::Other => Err(port_held(addr.port())),
+        Listener::Nothing => {
+            let python = bundled_python(exe).ok_or_else(|| not_installed(exe))?;
+            start_owned(&python, addr, wait, creation_flags)
+        }
+    }
+}
+
+/// Start the brain at `python` on `addr` with a fresh owner token, as
+/// [`ensure`] does, and wait up to `wait` for it to listen.
+fn start_owned(python: &Path, addr: SocketAddr, wait: Duration, creation_flags: u32) -> Result<OwnedBrain, String> {
+    let token = owner::random_hex()?;
+    let mut cmd = command(python, addr, &token);
+    with_creation_flags(&mut cmd, creation_flags);
+    Ok(OwnedBrain::Started(StartedBrain::start(cmd, addr, wait)?, token))
+}
+
+#[cfg(windows)]
+fn with_creation_flags(cmd: &mut Command, flags: u32) {
+    use std::os::windows::process::CommandExt;
+    if flags != 0 {
+        cmd.creation_flags(flags);
+    }
+}
+
+#[cfg(not(windows))]
+fn with_creation_flags(_: &mut Command, _: u32) {}
+
+/// Another program (not a Freefall brain) holds the app's port.
+fn port_held(port: u16) -> String {
+    let which = if cfg!(windows) {
+        format!("netstat -ano | findstr :{port}")
+    } else {
+        format!("ss -ltnp | grep :{port}")
+    };
+    format!(
+        "Port {port} is used by another program (not a Freefall brain). Freefall's brain stays on port {port}, \
+         where the MCP servers look for it. Close the program using port {port} (see which one with: {which}), \
+         then start Freefall again."
+    )
+}
+
+/// No bundled brain next to the app at `exe` (a cargo build, a copied binary).
+fn not_installed(exe: &Path) -> String {
+    match exe.parent().and_then(Path::parent) {
+        Some(root) => format!(
+            "Freefall's brain is not installed next to this app (no {}). Reinstall Freefall.",
+            root.join("brain").join("python").join("python.exe").display()
+        ),
+        None => "Freefall's brain is not installed next to this app. Reinstall Freefall.".into(),
+    }
+}
+
 /// The hint added to "cannot reach the brain" when this client did not
 /// start one (no bundled brain next to it, or a brain that stopped).
 pub const START_HINT: &str = "Start the brain first: run freefall-brain.cmd in another terminal and leave it open, \
@@ -264,6 +422,7 @@ pub const START_HINT: &str = "Start the brain first: run freefall-brain.cmd in a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::net::TcpListener;
 
     fn free_addr() -> SocketAddr {
@@ -354,6 +513,162 @@ mod tests {
             err.starts_with("cannot start the bundled brain (freefall-no-such-python):"),
             "{err}"
         );
+    }
+
+    /// A probe that answers `what` and records the addresses it was asked about.
+    fn probe_says(what: Listener, asked: &RefCell<Vec<SocketAddr>>) -> impl Fn(SocketAddr) -> Listener {
+        move |a| {
+            asked.borrow_mut().push(a);
+            what
+        }
+    }
+
+    #[test]
+    fn the_app_proves_a_launchers_brain_only_while_it_listens() {
+        let exe = Path::new("freefall-app.exe");
+        let token = "a".repeat(64);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let asked = RefCell::new(Vec::new());
+        let probe = probe_says(Listener::Freefall, &asked);
+        let owned = own_with(&url, exe, START_WAIT, 0, Some(token.clone()), &probe).unwrap();
+        assert!(matches!(&owned, OwnedBrain::FromLauncher(_)), "{owned:?}");
+        assert_eq!(owned.token(), token);
+        assert!(asked.borrow().is_empty(), "the launcher's brain is not probed");
+        // Its brain has gone: the token is not offered to whatever comes
+        // next. Nothing listens, and outside an install there is no brain
+        // to start. (Port 1: nothing listens there.)
+        let gone = "ws://127.0.0.1:1/v1/session";
+        let probe = probe_says(Listener::Nothing, &asked);
+        let err = own_with(gone, exe, START_WAIT, 0, Some(token), &probe).unwrap_err();
+        assert!(
+            err.starts_with("Freefall's brain is not installed next to this app"),
+            "{err}"
+        );
+        assert_eq!(asked.borrow().len(), 1, "probed once");
+    }
+
+    #[test]
+    fn another_freefall_brain_is_never_shared() {
+        let addr = free_addr();
+        let url = format!("ws://{addr}/v1/session");
+        let asked = RefCell::new(Vec::new());
+        let probe = probe_says(Listener::Freefall, &asked);
+        let err = own_with(&url, Path::new("freefall-app.exe"), START_WAIT, 0, None, &probe).unwrap_err();
+        assert_eq!(
+            err,
+            "Another Freefall brain is already running (the \"Freefall brain\" window on the taskbar). \
+             Close it, then start Freefall again."
+        );
+        assert_eq!(err, ANOTHER_BRAIN);
+        assert_eq!(*asked.borrow(), [addr], "probed once, at the asked address");
+    }
+
+    #[test]
+    fn another_program_on_the_port_is_named_and_the_brain_never_moves() {
+        let addr = free_addr();
+        let url = format!("ws://{addr}/v1/session");
+        let asked = RefCell::new(Vec::new());
+        let probe = probe_says(Listener::Other, &asked);
+        let err = own_with(&url, Path::new("freefall-app.exe"), START_WAIT, 0, None, &probe).unwrap_err();
+        let port = addr.port();
+        let first = format!("Port {port} is used by another program (not a Freefall brain).");
+        assert!(err.starts_with(&first), "{err}");
+        assert!(err.contains(&format!(":{port})")), "says how to find it: {err}");
+        assert_eq!(*asked.borrow(), [addr], "no other port is tried");
+    }
+
+    #[test]
+    fn the_real_probe_names_the_port_another_program_holds() {
+        use std::io::Write;
+        // A program that answers HTTP but is no WebSocket brain.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = other.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = other.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        });
+        let url = format!("ws://{addr}/v1/session");
+        let err = ensure_owned(&url, Path::new("freefall-app.exe"), START_WAIT).unwrap_err();
+        t.join().unwrap();
+        let first = format!("Port {} is used by another program", addr.port());
+        assert!(err.starts_with(&first), "{err}");
+    }
+
+    #[test]
+    fn a_free_port_without_a_bundled_brain_starts_nothing() {
+        let addr = free_addr();
+        let url = format!("ws://{addr}/v1/session");
+        let exe = Path::new("freefall-app.exe");
+        let err = ensure_owned_with_flags(&url, exe, START_WAIT, CREATE_NO_WINDOW).unwrap_err();
+        assert_eq!(
+            err,
+            "Freefall's brain is not installed next to this app. Reinstall Freefall."
+        );
+        assert!(!listening(addr), "nothing was started");
+        assert!(ensure_owned("http://127.0.0.1:1/v1/session", exe, START_WAIT).is_err());
+    }
+
+    #[test]
+    fn in_an_install_a_free_port_gets_the_bundled_brain() {
+        // The MSI's layout with an empty file for the brain's Python: it
+        // cannot start, and the error names the bundled Python, so the app
+        // went for it.
+        let root = std::env::temp_dir().join(format!("freefall-owned-layout-{}", std::process::id()));
+        let python = root.join("brain").join("python");
+        std::fs::create_dir_all(&python).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let exe = root.join("bin").join("freefall-app.exe");
+        let python_exe = python.join("python.exe");
+        assert_eq!(bundled_brain_python(&exe), None, "no python.exe yet");
+        let nothing = |_: SocketAddr| Listener::Nothing;
+        let url = format!("ws://{}/v1/session", free_addr());
+        let err = own_with(&url, &exe, START_WAIT, CREATE_NO_WINDOW, None, &nothing).unwrap_err();
+        let missing = format!("(no {})", python_exe.display());
+        assert!(err.contains(&missing), "{err}");
+        std::fs::write(&python_exe, b"").unwrap();
+        assert_eq!(bundled_brain_python(&exe), Some(python_exe.clone()));
+        let err = own_with(&url, &exe, START_WAIT, CREATE_NO_WINDOW, None, &nothing).unwrap_err();
+        std::fs::remove_dir_all(&root).unwrap();
+        let bundled = format!("cannot start the bundled brain ({}):", python_exe.display());
+        assert!(err.starts_with(&bundled), "{err}");
+    }
+
+    #[test]
+    fn an_owned_brain_never_prints_its_token() {
+        let owned = OwnedBrain::FromLauncher("a".repeat(64));
+        assert_eq!(owned.token(), "a".repeat(64));
+        assert_eq!(format!("{owned:?}"), "OwnedBrain::FromLauncher");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_started_brain_comes_with_a_fresh_token_and_stops_on_drop() {
+        // cmd.exe stands in for the brain's Python: it ignores the brain's
+        // arguments and reads its stdin pipe, which stays open while the
+        // brain runs. The test holds the port, as the brain would once it
+        // listens. CREATE_NO_WINDOW: no console window opens.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_exe, wait) = (Path::new("cmd.exe"), Duration::from_secs(20));
+        let owned = start_owned(cmd_exe, addr, wait, CREATE_NO_WINDOW).unwrap();
+        let (mut brain, token) = match owned {
+            OwnedBrain::Started(brain, token) => (brain, token),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(brain.exited().is_none(), "still running");
+        let pid = brain.child.id();
+        let started = crate::win::probe::start_time(pid);
+        assert!(started.is_some(), "the stand-in brain runs");
+        drop(brain);
+        assert_ne!(crate::win::probe::start_time(pid), started, "stopped with the app");
+        // Two starts, two tokens.
+        let again = start_owned(cmd_exe, addr, wait, CREATE_NO_WINDOW).unwrap();
+        assert_ne!(again.token(), token);
     }
 
     #[cfg(unix)]

@@ -361,6 +361,72 @@ pub fn require_on_target(
     Ok(())
 }
 
+/// Refused while one of Freefall's own windows (the Drive consent, a
+/// confirmation) waits for the user's answer.
+pub const WAITING_FOR_USER: &str = "refused: waiting for the user's answer in a Freefall window";
+/// Refused: a pointer point on one of Freefall's own windows.
+pub const ON_FREEFALL_WINDOW: &str = "refused: that point is on a Freefall window";
+/// Refused: keys while one of Freefall's own windows is in front.
+pub const FREEFALL_WINDOW_IN_FRONT: &str = "refused: a Freefall window is in front";
+
+/// Nothing is posted, in drive or background mode, while one of Freefall's
+/// windows waits for the user's answer (`blocked`, the app's
+/// `win::input::INPUT_BLOCKED`): the agent's own input must never answer
+/// for the user.
+pub fn blocked_guard(blocked: bool) -> Result<(), String> {
+    if blocked {
+        return Err(WAITING_FOR_USER.into());
+    }
+    Ok(())
+}
+
+/// Keys go to the window in front: refused while it is one of Freefall's
+/// own. `front_owner` is that window's process (0: no window in front),
+/// `me` this process.
+pub fn own_front_guard(front_owner: u32, me: u32) -> Result<(), String> {
+    if front_owner == me {
+        return Err(FREEFALL_WINDOW_IN_FRONT.into());
+    }
+    Ok(())
+}
+
+/// Drive mode, in full screen as in Private mode: Freefall's own windows
+/// (the Drive consent, a confirmation, the pill's Stop button) take only the
+/// user's clicks and keys. Every point the pointer moves to, presses or
+/// scrolls at must be off them: `owner_at` answers the process of the
+/// top-level window under a point (WindowFromPoint, then GetAncestor
+/// GA_ROOT; 0 where there is none), and `me` is this process. Keys go out
+/// only while none of them is in front (`own_front_guard`). Checked for the
+/// whole batch before anything is sent, as `require_on_target`. Releasing
+/// (key up, button up) is always allowed: it presses nothing new. `cursor`
+/// is where the pointer is now.
+pub fn require_off_own_windows(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    owner_at: &dyn Fn(f64, f64) -> u32,
+    front_owner: u32,
+    me: u32,
+) -> Result<(), String> {
+    let on_own = |(x, y): (f64, f64)| owner_at(x, y) == me;
+    let mut at = cursor;
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => {
+                at = (*x, *y);
+                if on_own(at) {
+                    return Err(ON_FREEFALL_WINDOW.into());
+                }
+            }
+            PlannedEvent::MouseDown { .. } | PlannedEvent::Scroll { .. } if on_own(at) => {
+                return Err(ON_FREEFALL_WINDOW.into());
+            }
+            PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } => own_front_guard(front_owner, me)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
 /// SendInput batches split at sleeps. `send` returns how many records
@@ -1446,5 +1512,161 @@ mod tests {
                 unit(b'c', KEYEVENTF_KEYUP),
             ]
         );
+    }
+
+    /// This process, for the own-window guards.
+    const ME: u32 = 4242;
+
+    #[test]
+    fn freefall_windows_take_no_agent_pointer_or_keys() {
+        // A Freefall window (the Drive consent, say) covers x >= 1000,
+        // another app the rest, and no window is under y >= 2000.
+        let owner_at = |x: f64, y: f64| {
+            if y >= 2000.0 {
+                0
+            } else if x >= 1000.0 {
+                ME
+            } else {
+                7
+            }
+        };
+        let check =
+            |events: &[PlannedEvent], cursor, front| require_off_own_windows(events, cursor, &owner_at, front, ME);
+        let on_own: Result<(), String> = Err(ON_FREEFALL_WINDOW.into());
+        let click = |x| {
+            [
+                PlannedEvent::MouseMove { x, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ]
+        };
+        assert!(check(&click(100.0), (1200.0, 10.0), 7).is_ok(), "another app's window");
+        assert_eq!(check(&click(1200.0), (100.0, 10.0), 7), on_own);
+        let double = [
+            PlannedEvent::MouseMove { x: 1200.0, y: 10.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert_eq!(check(&double, (100.0, 10.0), 7), on_own);
+        let nowhere = [PlannedEvent::MouseMove { x: 1200.0, y: 2500.0 }];
+        assert!(check(&nowhere, (0.0, 0.0), 7).is_ok(), "no window there is nobody's");
+        // A press or a scroll where the pointer already is: checked at the cursor.
+        let press = [PlannedEvent::MouseDown { button: Button::Left }];
+        assert_eq!(check(&press, (1200.0, 10.0), 7), on_own);
+        assert!(check(&press, (100.0, 10.0), 7).is_ok());
+        let scroll = [PlannedEvent::Scroll { dx: 0, dy: -3 }];
+        assert_eq!(check(&scroll, (1200.0, 10.0), 7), on_own);
+        assert!(check(&scroll, (100.0, 10.0), 7).is_ok());
+        let scroll_at = |x| {
+            [
+                PlannedEvent::MouseMove { x, y: 10.0 },
+                PlannedEvent::Scroll { dx: 0, dy: -3 },
+            ]
+        };
+        assert_eq!(check(&scroll_at(1200.0), (100.0, 10.0), 7), on_own);
+        // A drag that starts or ends on a Freefall window is refused as a whole.
+        let drag = |x1, x2| {
+            [
+                PlannedEvent::MouseMove { x: x1, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseMove { x: x2, y: 10.0 },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ]
+        };
+        assert_eq!(check(&drag(100.0, 1200.0), (0.0, 0.0), 7), on_own);
+        assert_eq!(check(&drag(1200.0, 100.0), (0.0, 0.0), 7), on_own);
+        assert!(check(&drag(100.0, 900.0), (1200.0, 10.0), 7).is_ok());
+        // Keys and typing only while no Freefall window is in front,
+        // wherever the pointer is: they go to the window in front.
+        let in_front: Result<(), String> = Err(FREEFALL_WINDOW_IN_FRONT.into());
+        let typing = [PlannedEvent::Unicode { text: "ok".into() }];
+        let enter = [
+            PlannedEvent::KeyDown { key: "return".into() },
+            PlannedEvent::KeyUp { key: "return".into() },
+        ];
+        assert_eq!(check(&typing, (100.0, 10.0), ME), in_front);
+        assert_eq!(check(&enter, (100.0, 10.0), ME), in_front);
+        assert!(check(&typing, (1200.0, 10.0), 7).is_ok());
+        assert!(check(&enter, (1200.0, 10.0), 0).is_ok(), "no window in front");
+        // Letting go is always allowed, over or behind a Freefall window,
+        // and so is a pause.
+        let release = [
+            PlannedEvent::KeyUp { key: "control".into() },
+            PlannedEvent::MouseUp { button: Button::Left },
+            PlannedEvent::Sleep { ms: 5 },
+        ];
+        assert!(check(&release, (1200.0, 10.0), ME).is_ok());
+    }
+
+    #[test]
+    fn nothing_is_posted_while_a_freefall_window_waits_for_the_user() {
+        assert!(blocked_guard(false).is_ok());
+        assert_eq!(blocked_guard(true), Err(WAITING_FOR_USER.to_string()));
+        assert!(own_front_guard(7, ME).is_ok());
+        assert!(own_front_guard(0, ME).is_ok(), "no window in front");
+        assert_eq!(own_front_guard(ME, ME), Err(FREEFALL_WINDOW_IN_FRONT.to_string()));
+        // The words the agent, and through it the user, reads.
+        assert_eq!(
+            WAITING_FOR_USER,
+            "refused: waiting for the user's answer in a Freefall window"
+        );
+        assert_eq!(ON_FREEFALL_WINDOW, "refused: that point is on a Freefall window");
+        assert_eq!(FREEFALL_WINDOW_IN_FRONT, "refused: a Freefall window is in front");
+    }
+
+    #[test]
+    fn a_freefall_window_opening_mid_line_stops_typing_within_one_pause() {
+        // win/input.rs checks the app's question and the window in front at
+        // every typing pause: a consent or confirmation window that opens
+        // while a line types stops it at the next character, and what the
+        // agent holds is let go.
+        use std::cell::Cell;
+        for (asks, front, error) in [(true, 7, WAITING_FOR_USER), (false, ME, FREEFALL_WINDOW_IN_FRONT)] {
+            let blocked = Cell::new(false);
+            let front_owner = Cell::new(7u32);
+            let mut held = Held::default();
+            let mut sent: Vec<Vec<Record>> = Vec::new();
+            let r = drive(
+                &[
+                    PlannedEvent::KeyDown { key: "shift".into() },
+                    PlannedEvent::Unicode { text: "abcdef".into() },
+                ],
+                SCREEN,
+                &no_layout,
+                &mut held,
+                &mut |b| {
+                    sent.push(b.to_vec());
+                    if sent.len() == 2 {
+                        // The app's window opens while 'b' goes out.
+                        blocked.set(asks);
+                        front_owner.set(front);
+                    }
+                    b.len()
+                },
+                &mut |_| {},
+                &mut |_, _| {
+                    blocked_guard(blocked.get())?;
+                    own_front_guard(front_owner.get(), ME)
+                },
+            );
+            assert_eq!(r.unwrap_err(), error);
+            assert_eq!(
+                sent.len(),
+                3,
+                "shift + a, then b, then the release; c to f never go out"
+            );
+            assert_eq!(
+                sent[2],
+                vec![Record::Key {
+                    vk: 0xA0,
+                    scan: 0,
+                    flags: KEYEVENTF_KEYUP
+                }],
+                "shift is let go"
+            );
+            assert!(held.is_empty());
+        }
     }
 }

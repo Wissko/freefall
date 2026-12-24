@@ -196,7 +196,8 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
 
 /// Pick the app instance for `--private NAME`: the process of the topmost
 /// visible window whose executable matches. `image` answers the image path
-/// of a pid (QueryFullProcessImageNameW).
+/// of a pid (QueryFullProcessImageNameW). Never this process, whatever its
+/// executable is called.
 pub fn find_target(
     windows: &[(isize, WindowInfo)],
     name: &str,
@@ -205,6 +206,16 @@ pub fn find_target(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
+    not_self(search(windows, name, image)?, std::process::id())
+}
+
+/// The search behind [`find_target`], once no refusal applies: the error
+/// says that no window matched.
+fn search(
+    windows: &[(isize, WindowInfo)],
+    name: &str,
+    image: &dyn Fn(u32) -> Option<String>,
+) -> Result<TargetBinding, String> {
     windows
         .iter()
         .filter(|(_, w)| w.on_screen)
@@ -237,9 +248,40 @@ pub fn find_target(
 /// The executable that hosts console programs on Windows 11 (public #919).
 const TERMINAL: &str = "WindowsTerminal";
 
-/// Names Private mode never binds, whatever is on screen: each one draws
-/// windows that belong to other programs.
+/// Why Private mode never binds Freefall itself.
+pub const SELF_TARGET: &str = "Freefall cannot target itself";
+/// Freefall's own executables are named freefall-* (freefall-windows,
+/// freefall-app).
+const OWN_PREFIX: &str = "freefall-";
+/// The end-to-end tests' stand-in app (src/bin/fixture.rs): built to be
+/// shared and driven, it asks the user nothing.
+const FIXTURE: &str = "freefall-fixture";
+
+/// `--private NAME` names one of Freefall's own executables (file stem, any
+/// folder, any case), the test fixture aside.
+fn names_freefall(name: &str) -> bool {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
+    let stem = file.strip_suffix(".exe").unwrap_or(&file);
+    stem.starts_with(OWN_PREFIX) && stem != FIXTURE
+}
+
+/// The instance found is never this process (`me`): a renamed copy of
+/// Freefall would otherwise pass the name check.
+fn not_self(found: TargetBinding, me: u32) -> Result<TargetBinding, String> {
+    if found.pid == me {
+        return Err(SELF_TARGET.into());
+    }
+    Ok(found)
+}
+
+/// Names Private mode never binds, whatever is on screen: Freefall itself,
+/// and programs that draw windows belonging to other programs.
 fn refusal(name: &str) -> Option<String> {
+    // Freefall's own windows (the Drive consent, confirmations) take only
+    // the user's answers: the agent never shares or drives them.
+    if names_freefall(name) {
+        return Some(SELF_TARGET.into());
+    }
     // Windows Terminal holds many tabs, each running its own program, so
     // binding it could show or type into the wrong tab (public #919).
     if exe_matches(name, TERMINAL) {
@@ -285,7 +327,7 @@ pub fn find_target_in(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
-    find_target(&window_infos(raws, start_time), name, image).map_err(|missing| {
+    let found = search(&window_infos(raws, start_time), name, image).map_err(|missing| {
         let lines = considered(raws, start_time, image, title);
         if lines.is_empty() {
             return format!("{missing}. No visible window was found at all");
@@ -295,7 +337,8 @@ pub fn find_target_in(
              this):\n{}",
             lines.join("\n")
         )
-    })
+    })?;
+    not_self(found, std::process::id())
 }
 
 /// One line per visible top-level window, topmost first: title, process
@@ -745,6 +788,65 @@ mod tests {
         };
         assert_eq!(find_target(&list, "powershell", &image).unwrap(), shell);
         assert_eq!(find_target(&list, "PowerShell.exe", &image).unwrap(), shell);
+    }
+
+    #[test]
+    fn freefall_never_targets_its_own_executables() {
+        // Its windows (the Drive consent, confirmations) take only the
+        // user's answers. Refused in any spelling, on screen or not, before
+        // any window is looked at, so nothing is listed.
+        let app = TargetBinding { pid: 1, start_time: 5 };
+        let w = WindowInfo {
+            owner: app,
+            rect: [0.0, 0.0, 1.0, 1.0],
+            on_screen: true,
+        };
+        let list = vec![(1, w)];
+        let image = |_| Some(r"C:\Program Files\Freefall\bin\freefall-app.exe".to_string());
+        let start = |pid: u32| Some(pid as u64);
+        let notitle = |_| String::new();
+        let raws = [raw(1, 1, [0, 0, 10, 10])];
+        let refused: Result<TargetBinding, String> = Err(SELF_TARGET.into());
+        for name in [
+            "freefall-app",
+            "Freefall-App.exe",
+            "FREEFALL-WINDOWS.EXE",
+            r"C:\Program Files\Freefall\bin\freefall-windows.exe",
+            "freefall-tray",
+        ] {
+            assert_eq!(find_target(&list, name, &image), refused, "{name}");
+            assert_eq!(find_target(&[], name, &image), refused, "{name}: nothing on screen");
+            let listed = find_target_in(&raws, name, &start, &image, &notitle);
+            assert_eq!(listed, refused, "{name}: a refusal lists nothing");
+        }
+        assert_eq!(SELF_TARGET, "Freefall cannot target itself");
+        // The end-to-end tests' fixture app is shared on purpose.
+        let fixture = |_| Some(r"C:\x\freefall-fixture.exe".to_string());
+        assert_eq!(find_target(&list, "freefall-fixture", &fixture), Ok(app));
+        assert_eq!(find_target(&list, "Freefall-Fixture.exe", &fixture), Ok(app));
+        // A name that only starts like Freefall's is an ordinary search.
+        let e = find_target(&list, "freefallx", &image).unwrap_err();
+        assert!(e.ends_with("start it first"), "{e}");
+    }
+
+    #[test]
+    fn this_process_is_never_bound_whatever_its_name() {
+        // A renamed copy of Freefall (notepad.exe, say): the window found is
+        // this process's, so nothing is bound and nothing is listed.
+        let me = std::process::id();
+        let image = |_| Some(r"C:\x\notepad.exe".to_string());
+        let start = |pid: u32| Some(pid as u64);
+        let notitle = |_| String::new();
+        let refused: Result<TargetBinding, String> = Err(SELF_TARGET.into());
+        let ours = [raw(1, me, [0, 0, 400, 300])];
+        assert_eq!(find_target(&window_infos(&ours, &start), "notepad", &image), refused);
+        assert_eq!(find_target_in(&ours, "notepad", &start, &image, &notitle), refused);
+        // Another process of that name is bound as before.
+        let theirs = [raw(2, me.wrapping_add(1), [0, 0, 400, 300])];
+        let found = find_target_in(&theirs, "notepad", &start, &image, &notitle).unwrap();
+        assert_eq!(found.pid, me.wrapping_add(1));
+        assert_eq!(not_self(found, found.pid), Err(SELF_TARGET.to_string()));
+        assert_eq!(not_self(found, me), Ok(found));
     }
 }
 
