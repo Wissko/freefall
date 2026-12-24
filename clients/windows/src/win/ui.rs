@@ -31,7 +31,18 @@
 //! - Allow, Share and Resume take no click while a window of another
 //!   program lies over the button ([`covered`]): it could show other words
 //!   there and let the click through. Freefall brings its window to the
-//!   front instead, and the next click counts.
+//!   front instead, and the next click counts. When its window cannot
+//!   rise above that one, or that one comes back on top, the window names
+//!   the program instead, and so does app.log ([`stays_over`]). A program
+//!   with UIAccess (Magnifier, Narrator, the on-screen keyboard) never
+//!   counts: no window of Freefall's can rise above it, and Windows grants
+//!   UIAccess only to a signed program installed in a protected folder;
+//! - Allow answers a confirmation only while the window that was in front
+//!   as it was asked still is: the approved step acts on whatever is in
+//!   front when it runs ([`front_unchanged`]);
+//! - a confirmation never opens in a slot another one left less than
+//!   three seconds before ([`free_slot`]): the pointer may still rest on
+//!   the old Allow there.
 //!
 //! The limits left: another program running as the user can inject real
 //! input with SendInput, without Freefall's tag, and that input need not
@@ -296,6 +307,7 @@ pub fn run_status_ui(updates: Receiver<UiUpdate>, commands: Sender<UiCommand>) {
         status,
         pill,
         confirms: Vec::new(),
+        freed: Vec::new(),
         label: String::new(),
         status_text: String::new(),
         recipients: String::new(),
@@ -365,6 +377,9 @@ const MAX_COUNTDOWN_S: f64 = 120.0;
 const PILL_LABEL_MAX: usize = 48;
 const LABEL_MAX: usize = 80;
 const SUMMARY_LINES: i32 = 8;
+/// Lines of a confirmation's bold line that says why a click on Allow was
+/// not taken ([`ConfirmWindow::refuse`]).
+const REFUSAL_LINES: i32 = 4;
 /// Lines of the status window's status line. A longer status loses its
 /// middle, marked; the capture note has a line of its own below it.
 pub(crate) const STATUS_LINES: i32 = 3;
@@ -676,11 +691,27 @@ fn countdown_ms(countdown_s: f64) -> u64 {
     (countdown_s.min(MAX_COUNTDOWN_S) * 1000.0) as u64
 }
 
-/// The lowest slot no open confirmation uses (slot 0 is just below the
-/// pill). Open windows keep their place: nothing moves under the user's
-/// pointer.
-fn free_slot(used: &[usize]) -> usize {
-    (0..=used.len()).find(|slot| !used.contains(slot)).unwrap_or(used.len())
+/// How long a slot a confirmation left stays empty: a pointer that rested
+/// on its Allow is not on the next question's Allow.
+const SLOT_REST: Duration = Duration::from_secs(3);
+
+/// The lowest slot that no open confirmation uses (`used`) and that none
+/// left in the [`SLOT_REST`] before `now` (`freed`: slots and when each was
+/// last freed). Slot 0 is just below the pill. Open windows keep their
+/// place, so nothing moves under the user's pointer, and a question that
+/// opens right after another one closed opens lower, not under a pointer
+/// that may still rest on the old Allow (an agent can close its own
+/// question and ask again at once).
+fn free_slot(used: &[usize], freed: &[(usize, Instant)], now: Instant) -> usize {
+    let resting = |slot: usize| {
+        freed
+            .iter()
+            .any(|&(left, at)| left == slot && now.saturating_duration_since(at) < SLOT_REST)
+    };
+    let last = used.len() + freed.len();
+    (0..=last)
+        .find(|&slot| !used.contains(&slot) && !resting(slot))
+        .unwrap_or(last)
 }
 
 /// Where the confirmation in `slot` opens: centred across the work area,
@@ -918,32 +949,72 @@ struct Above {
     pid: u32,
     /// Visible, not cloaked, not minimized, not fully transparent.
     shown: bool,
-    /// Layered or transparent: a click may pass through it to the window
-    /// below while it shows something else there.
+    /// A click may pass through it to the window below while it shows
+    /// something else there ([`see_through`]).
     see_through: bool,
+    /// Its program runs with UIAccess (Magnifier, Narrator, Voice Access,
+    /// the on-screen keyboard): its windows stay above any window Freefall
+    /// can raise, and Windows grants UIAccess only to a signed program
+    /// installed in a protected folder.
+    ui_access: bool,
+    /// Where it shows ([`shown_bounds`]); measured only for a window that
+    /// may count.
     rect: RECT,
 }
 
-/// Whether `button` (screen pixels) lies under a window of another program
-/// (`me` is this process) that shows and lets clicks through: it could
+/// The program (its pid) whose window lies over `button` (screen pixels),
+/// shows and lets clicks through, the nearest first: that window could
 /// show other words over the button. `above` lists the windows above
-/// Freefall's, nearest first.
-fn covered(button: RECT, above: &[Above], me: u32) -> bool {
+/// Freefall's, nearest first. Windows of this process (`me`, the pill) and
+/// of UIAccess programs never count. None: the button is in plain view.
+fn covered(button: RECT, above: &[Above], me: u32) -> Option<u32> {
     let overlaps =
         |r: RECT| r.left < button.right && button.left < r.right && r.top < button.bottom && button.top < r.bottom;
     above
         .iter()
-        .any(|w| w.pid != me && w.shown && w.see_through && overlaps(w.rect))
+        .find(|w| w.pid != me && w.shown && w.see_through && !w.ui_access && overlaps(w.rect))
+        .map(|w| w.pid)
+}
+
+/// Whether a window can let a click through to the window below while it
+/// shows something else there, from its extended style and the flags
+/// GetLayeredWindowAttributes gives (`layered`, None when it fails). Yes
+/// for WS_EX_TRANSPARENT, and for a layered window with a colour key or
+/// with per-pixel alpha (drawn with UpdateLayeredWindow, for which
+/// GetLayeredWindowAttributes fails). A layered window with one alpha for
+/// every pixel (LWA_ALPHA alone, as Chromium and Electron windows are)
+/// takes every click itself; at alpha 0 it does not show at all.
+fn see_through(ex_style: u32, layered: Option<u32>) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::LWA_COLORKEY;
+    if ex_style & WS_EX_TRANSPARENT.0 != 0 {
+        return true;
+    }
+    ex_style & WS_EX_LAYERED.0 != 0 && layered.is_none_or(|flags| flags & LWA_COLORKEY.0 != 0)
+}
+
+/// Where a window shows: the frame DWM draws for it (`frame`,
+/// DWMWA_EXTENDED_FRAME_BOUNDS), without the invisible resize borders that
+/// GetWindowRect (`window`) counts on its left, right and bottom, which lie
+/// over whatever is next to it. GetWindowRect when DWM gives no frame, or
+/// an empty one.
+fn shown_bounds(frame: Option<RECT>, window: RECT) -> RECT {
+    frame.filter(|f| f.right > f.left && f.bottom > f.top).unwrap_or(window)
 }
 
 /// The most windows [`windows_above`] looks at.
 const MAX_ABOVE: usize = 4096;
 
-/// The top-level windows above `button`'s window, nearest first.
+/// The top-level windows above `button`'s window, nearest first. Only a
+/// window of another program that shows and can let a click through is
+/// measured, and its program asked about UIAccess (once per program): the
+/// others never count ([`covered`]).
 fn windows_above(button: HWND) -> Vec<Above> {
+    use windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS;
+    let me = std::process::id();
     let mut above = Vec::new();
+    let mut asked: Vec<(u32, bool)> = Vec::new();
     // SAFETY: plain queries on top-level windows; one that went away
-    // meanwhile fails harmlessly.
+    // meanwhile fails harmlessly. Every out pointer outlives its call.
     unsafe {
         let mut h = GetAncestor(button, GA_ROOT);
         while above.len() < MAX_ABOVE {
@@ -957,16 +1028,42 @@ fn windows_above(button: HWND) -> Vec<Above> {
             let cloaked =
                 DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut cloaked).cast::<c_void>(), 4).is_ok() && cloaked != 0;
             let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
-            let invisible = GetLayeredWindowAttributes(h, None, Some(&raw mut alpha), Some(&raw mut flags)).is_ok()
-                && flags.0 & LWA_ALPHA.0 != 0
-                && alpha == 0;
+            let layered = GetLayeredWindowAttributes(h, None, Some(&raw mut alpha), Some(&raw mut flags))
+                .is_ok()
+                .then_some(flags.0);
+            let invisible = layered.is_some_and(|flags| flags & LWA_ALPHA.0 != 0) && alpha == 0;
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(h, &mut rect);
+            let shown = IsWindowVisible(h).as_bool() && !cloaked && !IsIconic(h).as_bool() && !invisible;
+            let through = see_through(ex, layered);
+            let (mut rect, mut ui_access) = (RECT::default(), false);
+            if shown && through && pid != me {
+                let mut frame = RECT::default();
+                let framed = DwmGetWindowAttribute(
+                    h,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&raw mut frame).cast::<c_void>(),
+                    size_of::<RECT>() as u32,
+                )
+                .is_ok();
+                let mut window = RECT::default();
+                let _ = GetWindowRect(h, &mut window);
+                rect = shown_bounds(framed.then_some(frame), window);
+                ui_access = match asked.iter().find(|(seen, _)| *seen == pid) {
+                    Some(&(_, on)) => on,
+                    None => {
+                        // A token Windows will not read is no UIAccess: the
+                        // window counts.
+                        let on = ui_access_of(pid).unwrap_or(false);
+                        asked.push((pid, on));
+                        on
+                    }
+                };
+            }
             above.push(Above {
                 pid,
-                shown: IsWindowVisible(h).as_bool() && !cloaked && !IsIconic(h).as_bool() && !invisible,
-                see_through: ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0,
+                shown,
+                see_through: through,
+                ui_access,
                 rect,
             });
         }
@@ -974,14 +1071,52 @@ fn windows_above(button: HWND) -> Vec<Above> {
     above
 }
 
-/// Whether a window of another program covers `button` now ([`covered`]).
-fn covered_now(button: HWND) -> bool {
+/// Whether the program `pid` runs with UIAccess, as its token says; None
+/// when Windows will not say (a program that runs as administrator, or one
+/// that just ended).
+fn ui_access_of(pid: u32) -> Option<bool> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUIAccess};
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: query access only; each handle opened here is closed here,
+    // and `on` and `length` outlive the call that fills them.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        opened.ok()?;
+        let (mut on, mut length) = (0u32, 0u32);
+        let read = GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some((&raw mut on).cast::<c_void>()),
+            size_of::<u32>() as u32,
+            &mut length,
+        );
+        let _ = CloseHandle(token);
+        read.ok()?;
+        Some(on != 0)
+    }
+}
+
+/// The program whose see-through window covers `button` now, if one does
+/// ([`covered`]).
+fn covered_by(button: HWND) -> Option<u32> {
     let mut rect = RECT::default();
     // SAFETY: a plain query on our own button.
     if unsafe { GetWindowRect(button, &mut rect) }.is_err() {
-        return false;
+        return None;
     }
     covered(rect, &windows_above(button), std::process::id())
+}
+
+/// Whether a window of another program covers `button` now ([`covered`]).
+fn covered_now(button: HWND) -> bool {
+    covered_by(button).is_some()
 }
 
 fn push(event: Event) {
@@ -1172,6 +1307,10 @@ fn font(dpi: u32, weight: u32) -> HFONT {
 /// DT_WORDBREAK, or on one line with DT_SINGLELINE.
 fn measure(font: HFONT, text: &str, width: i32, format: DRAW_TEXT_FORMAT) -> (i32, i32) {
     let mut chars: Vec<u16> = text.encode_utf16().filter(|&c| c != 0).collect();
+    let length = chars.len();
+    // A NUL after the text, so that DrawTextW never gets the dangling
+    // pointer of an empty buffer: it reads it even for no characters.
+    chars.push(0);
     let mut rect = RECT {
         left: 0,
         top: 0,
@@ -1185,7 +1324,7 @@ fn measure(font: HFONT, text: &str, width: i32, format: DRAW_TEXT_FORMAT) -> (i3
         let old = SelectObject(dc, font.into());
         DrawTextW(
             dc,
-            &mut chars,
+            &mut chars[..length],
             &mut rect,
             DT_CALCRECT | DT_NOPREFIX | DT_EXPANDTABS | format,
         );
@@ -1499,6 +1638,13 @@ fn in_flight(delivering: Option<HWND>, button: HWND) -> bool {
 
 extern "system" fn consent_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if let Some(result) = common(hwnd, msg, wparam, lparam, Kind::Consent) {
+        return result;
+    }
+    // A click on its buttons leaves it where it is among the windows, so
+    // the click counts ([`consent_activation`]).
+    if msg == WM_MOUSEACTIVATE
+        && let Some(result) = consent_activation(loword(lparam.0 as usize))
+    {
         return result;
     }
     if msg == WM_KEYDOWN && wparam.0 == usize::from(VK_ESCAPE.0) {
@@ -1834,10 +1980,17 @@ struct ConsentWindow {
     body: HWND,
     allow: HWND,
     cancel: HWND,
+    /// Why the last click on its yes button was not taken, in bold under
+    /// the body ([`ConsentWindow::refuse`]); empty while none was refused.
+    refusal: HWND,
     title_text: String,
     body_text: String,
     allow_text: String,
     cancel_text: String,
+    refusal_text: String,
+    /// A covered click on its yes button raised the window already
+    /// ([`stays_over`]).
+    raised: bool,
 }
 
 impl ConsentWindow {
@@ -1854,11 +2007,14 @@ impl ConsentWindow {
             body: window.child(w!("STATIC"), &text.body, wrapped, 0)?,
             allow: window.child(QUIET_BUTTON, &text.allow, 0, ID_ALLOW)?,
             cancel: window.child(QUIET_BUTTON, &text.cancel, 0, ID_REFUSE)?,
+            refusal: window.child(w!("STATIC"), "", wrapped, 0)?,
             fonts: Fonts::new(dpi_of(window.hwnd)),
             title_text: text.title.clone(),
             body_text: text.body.clone(),
             allow_text: text.allow.clone(),
             cancel_text: text.cancel.clone(),
+            refusal_text: String::new(),
+            raised: false,
             window,
         };
         consent.layout();
@@ -1871,6 +2027,7 @@ impl ConsentWindow {
         let dpi = dpi_of(hwnd);
         let old = self.fonts.refresh(dpi);
         set_font(self.heading, self.fonts.bold);
+        set_font(self.refusal, self.fonts.bold);
         for control in [self.body, self.allow, self.cancel] {
             set_font(control, self.fonts.normal);
         }
@@ -1888,11 +2045,18 @@ impl ConsentWindow {
             .max(label(&self.cancel_text))
             .max(px(104))
             .min((inner - gap) / 2);
+        // Why the last click on the yes button was not taken, when it was not.
+        let refused = if self.refusal_text.is_empty() {
+            0
+        } else {
+            measure(bold, &self.refusal_text, inner, WRAPPED).1.max(line)
+        };
+        let below = if refused > 0 { refused + px(8) } else { 0 };
         // The body as tall as the primary work area lets it be: a longer one
         // loses its middle, marked, never its end.
         let (_, work) = primary();
         let chrome = outer_size(hwnd, width, 0, dpi).1;
-        let room = (work.bottom - work.top - chrome - (2 * margin + heading + px(8 + 16) + bh)).max(line);
+        let room = (work.bottom - work.top - chrome - (2 * margin + heading + px(8 + 16) + bh + below)).max(line);
         let body_text = fit_middle(&self.body_text, KEEP_TAIL, |text| {
             let (w, h) = measure(normal, text, inner, WRAPPED);
             w <= inner && h <= room
@@ -1903,7 +2067,9 @@ impl ConsentWindow {
         place(self.heading, margin, y, inner, heading);
         y += heading + px(8);
         place(self.body, margin, y, inner, body);
-        y += body + px(16);
+        y += body + px(8);
+        place(self.refusal, margin, y, inner, refused);
+        y += below + px(8);
         place(self.allow, width - margin - 2 * bw - gap, y, bw, bh);
         place(self.cancel, width - margin - bw, y, bw, bh);
         self.window.resize_client(width, y + bh + margin, dpi);
@@ -1923,11 +2089,38 @@ impl ConsentWindow {
         self.window.shown = Instant::now();
     }
 
+    /// A click on the yes button that a see-through window of another
+    /// program covered: no answer ([`uncover`]). When that window stays over
+    /// the button, a line under the body says whose it is, and so does
+    /// app.log.
+    fn covered_yes(&mut self) {
+        let before = covered_by(self.allow);
+        let after = uncover(&self.window, self.allow);
+        if let Some(pid) = stays_over(before, after, self.raised) {
+            let then = format!("Close it, or click {}.", self.cancel_text);
+            let why = stays_over_text(&self.allow_text, &exe_name(pid), &then);
+            log_line(&format!("consent window: {why}"));
+            self.refuse(why);
+        }
+        self.raised = true;
+    }
+
+    /// Says, in bold under the body, why the click on the yes button was not
+    /// taken. The window grows to show it and comes back to the centre, in
+    /// front; its half second starts again.
+    fn refuse(&mut self, why: String) {
+        self.refusal_text = why;
+        set_text(self.refusal, &self.refusal_text);
+        self.layout();
+        self.show();
+    }
+
     /// Runs this thread's messages until the user answers: true only for an
     /// accepted click on Allow. WM_QUIT is put back and counts as Cancel. A
     /// click on Allow that another program's window covered does not count:
     /// the window comes to the front instead, with a beep, and the next
-    /// click counts.
+    /// click counts; when that window stays over Allow, a line under the
+    /// body says whose it is ([`ConsentWindow::covered_yes`]).
     fn answer(&mut self) -> bool {
         let mut msg = MSG::default();
         loop {
@@ -1941,7 +2134,7 @@ impl ConsentWindow {
                         covered,
                     } if window == self.window.hwnd && accept_click(extra, ms_between(self.window.shown, at)) => {
                         match id {
-                            ID_ALLOW if covered => uncover(&self.window),
+                            ID_ALLOW if covered => self.covered_yes(),
                             ID_ALLOW => return true,
                             ID_REFUSE => return false,
                             _ => {}
@@ -2310,6 +2503,14 @@ struct ConfirmWindow {
     _prompt: PromptGuard,
     id: String,
     slot: usize,
+    /// The window in front as the question was asked ([`front_unchanged`]).
+    front: Option<Front>,
+    /// Why the last click on Allow was not taken, in bold under the summary
+    /// and its notice ([`ConfirmWindow::refuse`]); empty while none was.
+    refusal: HWND,
+    refusal_text: String,
+    /// A covered click on Allow raised the window already ([`stays_over`]).
+    raised: bool,
     deadline: Instant,
     /// The whole summary as it may show ([`summary_text`]), fitted again
     /// when the DPI changes.
@@ -2346,6 +2547,10 @@ impl ConfirmWindow {
             _prompt: prompt,
             id,
             slot,
+            front: None,
+            refusal: window.child(w!("STATIC"), "", SS_NOPREFIX | SS_EDITCONTROL, 0)?,
+            refusal_text: String::new(),
+            raised: false,
             deadline,
             summary_text,
             window,
@@ -2366,6 +2571,7 @@ impl ConfirmWindow {
         let old = self.fonts.refresh(dpi);
         set_font(self.title, self.fonts.bold);
         set_font(self.notice, self.fonts.bold);
+        set_font(self.refusal, self.fonts.bold);
         for control in [self.summary, self.countdown, self.allow, self.deny] {
             set_font(control, self.fonts.normal);
         }
@@ -2405,6 +2611,18 @@ impl ConfirmWindow {
         if noticed > 0 {
             y += noticed + px(4);
         }
+        // Why the last click on Allow was not taken, when it was not.
+        let refused = if self.refusal_text.is_empty() {
+            0
+        } else {
+            measure(self.fonts.bold, &self.refusal_text, inner, WRAPPED)
+                .1
+                .clamp(line, REFUSAL_LINES * line)
+        };
+        place(self.refusal, margin, y, inner, refused);
+        if refused > 0 {
+            y += refused + px(4);
+        }
         place(self.countdown, margin, y, inner, line);
         y += line + px(10);
         let (bw, bh, gap) = (px(88), px(28), px(8));
@@ -2412,9 +2630,10 @@ impl ConfirmWindow {
         place(self.deny, width - margin - bw, y, bw, bh);
         let size = outer_size(hwnd, width, y + bh + margin, dpi);
         // One slot per open confirmation, each as tall as the tallest can
-        // be (a full summary and two lines of notice), stacked down from
-        // just below the pill.
-        let step = (SUMMARY_LINES + 4) * line + 2 * margin + px(4 + 6 + 4 + 10 + CONFIRM_GAP) + bh + 2;
+        // be (a full summary, two lines of notice and the longest refusal),
+        // stacked down from just below the pill.
+        let step =
+            (SUMMARY_LINES + 4 + REFUSAL_LINES) * line + 2 * margin + px(4 + 6 + 4 + 4 + 10 + CONFIRM_GAP) + bh + 2;
         let (_, work) = primary();
         let first = work.top + px(PILL_TOP) + pill_height(self.fonts.bold, dpi) + px(CONFIRM_GAP);
         let (x, y) = confirm_origin(work, size, first, step, self.slot);
@@ -2443,17 +2662,173 @@ impl ConfirmWindow {
     fn show_countdown(&self, left_s: f64) {
         set_text(self.countdown, &countdown_label(left_s));
     }
+
+    /// Says, in bold under the summary, why the click on Allow was not
+    /// taken. When the window grows to show it, its buttons move down and
+    /// its half second starts again.
+    fn refuse(&mut self, why: String) {
+        self.refusal_text = why;
+        set_text(self.refusal, &self.refusal_text);
+        self.layout();
+    }
 }
 
 /// A click on Allow, Share or Resume that a window of another program
 /// covered: no answer. Freefall's window comes to the front of the windows
-/// that stay on top, its half second starts again, and Windows beeps.
-fn uncover(window: &Window) {
+/// that stay on top, its half second starts again, and Windows beeps. Then
+/// `button` is checked again: the program whose see-through window still
+/// lies over it, if one does, is one Freefall's window cannot rise above
+/// ([`stays_over`]).
+fn uncover(window: &Window, button: HWND) -> Option<u32> {
     window.raise();
+    beep();
+    covered_by(button)
+}
+
+/// The program whose see-through window keeps Allow, Share or Resume
+/// covered once Freefall raised its window: the one still over the button
+/// after this raise (`after`), else, when an earlier raise for that button
+/// did not keep it clear (`raised_before`), the one over it before this
+/// raise (`before`), which puts itself back on top. None: the raise cleared
+/// the button, and the next click counts.
+fn stays_over(before: Option<u32>, after: Option<u32>, raised_before: bool) -> Option<u32> {
+    after.or(before.filter(|_| raised_before))
+}
+
+/// The longest program file name the windows show.
+const EXE_NAME_MAX: usize = 40;
+
+/// What a window says when a see-through window of another program stays
+/// over its `button` (the button's label): `exe` names the program ("" when
+/// Windows will not say), `then` says what the user can do.
+fn stays_over_text(button: &str, exe: &str, then: &str) -> String {
+    let program = if exe.is_empty() { "another program" } else { exe };
+    format!("{button} was not taken: a see-through window of {program} stays over it. {then}")
+}
+
+/// What every status line about a Resume that was not taken starts with
+/// ([`RESUME_COVERED`], and [`stays_over_text`] for Resume).
+const RESUME_NOT_TAKEN: &str = "Resume was not taken:";
+
+/// Whether the status line is about a Resume that was not taken: once
+/// Drive acts again, or stopped again, it is not true any more.
+fn about_resume(status: &str) -> bool {
+    status.starts_with(RESUME_NOT_TAKEN)
+}
+
+/// The window in front as a question was asked: its root window, and the
+/// file name of its program ("" when Windows would not say), never its
+/// title. Allow answers only while that window is still in front
+/// ([`front_unchanged`]).
+#[derive(Clone, Debug, PartialEq)]
+struct Front {
+    root: HWND,
+    exe: String,
+}
+
+/// The root of the window in front now; None when no window is.
+fn front_root() -> Option<HWND> {
+    // SAFETY: plain queries about the window in front.
+    let root = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
+    (!root.is_invalid()).then_some(root)
+}
+
+/// The window in front now, as a question keeps it; None when no window is.
+fn front_now() -> Option<Front> {
+    let root = front_root()?;
+    Some(Front {
+        root,
+        exe: exe_name(super::probe::pid_of(root)),
+    })
+}
+
+/// Whether Allow may answer a question asked while `asked` was the root of
+/// the window in front, now that `now` is. The approved step acts on what
+/// is in front when it runs (a key has no point to check), so after a
+/// window switch while the question waited it would act on another window.
+/// Always when no window was in front as it was asked.
+fn front_unchanged(asked: Option<HWND>, now: Option<HWND>) -> bool {
+    asked.is_none_or(|asked| now == Some(asked))
+}
+
+/// What a confirmation says when Allow was not taken because the window in
+/// front changed since the question: `exe` names the program that was in
+/// front then ("" when Windows would not say).
+fn front_changed_text(exe: &str) -> String {
+    if exe.is_empty() {
+        "The window in front changed since this question. Click the window that was in front, then Allow, or click \
+         Deny."
+            .to_string()
+    } else {
+        format!(
+            "The window in front changed since this question (it was {exe}). Click that window, then Allow, or click \
+             Deny."
+        )
+    }
+}
+
+/// The file name of the program `pid` runs ([`file_name`]); "" when Windows
+/// will not say.
+fn exe_name(pid: u32) -> String {
+    super::probe::image_path(pid)
+        .map(|path| file_name(&path))
+        .unwrap_or_default()
+}
+
+/// The last part of a program's path ("notepad.exe"), on one line, without
+/// control or invisible format characters (a direction override could make
+/// it read as another name), at most [`EXE_NAME_MAX`] characters.
+fn file_name(path: &str) -> String {
+    one_line(path.rsplit(['\\', '/']).next().unwrap_or_default(), EXE_NAME_MAX)
+}
+
+/// What the consent window answers to WM_MOUSEACTIVATE for a click whose
+/// hit test is `hit`. On its buttons and its text (HTCLIENT) it is not
+/// activated: activation would bring it in front of a window that stays on
+/// top and lies above it (the taskbar after a click there), which starts
+/// its half second again and makes that very click do nothing. Elsewhere
+/// (its caption) None, the default, so a caption drag works as in any
+/// window.
+fn consent_activation(hit: u16) -> Option<LRESULT> {
+    use windows::Win32::UI::WindowsAndMessaging::HTCLIENT;
+    (u32::from(hit) == HTCLIENT).then_some(LRESULT(MA_NOACTIVATE as isize))
+}
+
+/// Windows' exclamation sound: a click was not taken.
+fn beep() {
     // SAFETY: asks Windows to play its exclamation sound; returns at once.
     unsafe {
         let _ = MessageBeep(MB_ICONEXCLAMATION);
     }
+}
+
+/// One line in the app's log, `app.log`, as [`crate::app::AppLog`] writes
+/// them (the UTC time and the thread first), appended to the log the app
+/// keeps open, which nothing here moves aside. Only file names of programs
+/// go there, never a window title. Nothing is written in tests, nor when
+/// the log does not exist.
+fn log_line(text: &str) {
+    use std::io::Write;
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = crate::app::log_path() else {
+        return;
+    };
+    let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let thread = std::thread::current();
+    let line = format!(
+        "{} [{}] {text}\n",
+        crate::app::utc_stamp(now),
+        thread.name().unwrap_or("-")
+    );
+    let _ = file.write_all(line.as_bytes());
 }
 
 /// What a question does as it reaches the windows.
@@ -2498,6 +2873,8 @@ struct StatusUi {
     status: StatusWindow,
     pill: PillWindow,
     confirms: Vec<ConfirmWindow>,
+    /// Confirmation slots freed lately, and when ([`free_slot`]).
+    freed: Vec<(usize, Instant)>,
     label: String,
     status_text: String,
     recipients: String,
@@ -2576,12 +2953,17 @@ impl StatusUi {
                 countdown_s,
             } => self.ask(confirm_id, &summary, countdown_s),
             // Settled elsewhere: the window goes, nothing is sent.
-            UiUpdate::ConfirmClosed { confirm_id } => self.confirms.retain(|c| c.id != confirm_id),
+            UiUpdate::ConfirmClosed { confirm_id } => {
+                if let Some(index) = self.confirms.iter().position(|c| c.id == confirm_id) {
+                    drop(self.take_confirm(index));
+                }
+            }
             UiUpdate::Stopped(reason) => self.stop(reason),
             UiUpdate::Resumed => {
                 if self.fatal.is_none() {
                     self.stopped = None;
                     self.status.stay_on_top(false);
+                    self.forget_resume_line();
                     self.refresh();
                 }
             }
@@ -2589,21 +2971,19 @@ impl StatusUi {
         }
     }
 
-    /// A click on a button. Allow and Resume take none that another
-    /// program's window covered ([`covered`]): that window could show other
-    /// words over them. Freefall's window comes forward instead, and the
-    /// next click counts. Stop, Quit and Deny always count: they are safe.
+    /// A click on a button. Allow and Resume take none that a see-through
+    /// window of another program covered ([`covered`]): that window could
+    /// show other words over them. Freefall's window comes forward instead,
+    /// and the next click counts, or the window names the program whose
+    /// window stays over the button. Allow also takes none once the window
+    /// in front changed since its question ([`StatusUi::allow`]). Stop, Quit
+    /// and Deny always count: they are safe.
     fn click(&mut self, window: HWND, id: u16, extra: usize, at: Instant, covered: bool) {
         if window == self.status.window.hwnd {
             if accept_click(extra, ms_between(self.status.window.shown, at)) {
                 match id {
                     ID_STOP => self.user_stop(),
-                    ID_RESUME if covered && self.fatal.is_none() && self.stopped.is_some() => {
-                        self.status.stay_on_top(true);
-                        uncover(&self.status.window);
-                        self.status_text = RESUME_COVERED.to_string();
-                        self.refresh();
-                    }
+                    ID_RESUME if covered && self.fatal.is_none() && self.stopped.is_some() => self.covered_resume(),
                     ID_RESUME => self.user_resume(),
                     ID_QUIT => self.finish(End::Quit),
                     _ => {}
@@ -2613,12 +2993,67 @@ impl StatusUi {
             && accept_click(extra, ms_between(self.confirms[index].window.shown, at))
         {
             match id {
-                ID_ALLOW if covered => uncover(&self.confirms[index].window),
-                ID_ALLOW => self.settle(index, true),
+                ID_ALLOW if covered => self.covered_allow(index),
+                ID_ALLOW => self.allow(index),
                 ID_REFUSE => self.settle(index, false),
                 _ => {}
             }
         }
+    }
+
+    /// A click on Resume that a see-through window of another program
+    /// covered: no Resume ([`uncover`]). The status window joins the windows
+    /// that stay on top, at their front. The status line says to click
+    /// Resume again, or, when that window stays over Resume, whose it is,
+    /// and so does app.log.
+    fn covered_resume(&mut self) {
+        let resume = self.status.resume;
+        let before = covered_by(resume);
+        let raised_before = self.status.on_top;
+        self.status.stay_on_top(true);
+        let after = uncover(&self.status.window, resume);
+        self.status_text = match stays_over(before, after, raised_before) {
+            Some(pid) => {
+                let why = stays_over_text("Resume", &exe_name(pid), "Close it, then click Resume.");
+                log_line(&format!("status window: {why}"));
+                why
+            }
+            None => RESUME_COVERED.to_string(),
+        };
+        self.refresh();
+    }
+
+    /// A click on Allow that a see-through window of another program
+    /// covered: no answer ([`uncover`]). When that window stays over Allow,
+    /// the confirmation says whose it is, and so does app.log.
+    fn covered_allow(&mut self, index: usize) {
+        let confirm = &mut self.confirms[index];
+        let before = covered_by(confirm.allow);
+        let after = uncover(&confirm.window, confirm.allow);
+        if let Some(pid) = stays_over(before, after, confirm.raised) {
+            let why = stays_over_text("Allow", &exe_name(pid), "Close it, or click Deny.");
+            log_line(&format!("confirmation {}: {why}", confirm.id));
+            confirm.refuse(why);
+        }
+        confirm.raised = true;
+    }
+
+    /// A click on Allow that nothing covered: the answer, unless the window
+    /// in front changed since the question was asked ([`front_unchanged`]).
+    /// Then Windows beeps, and the confirmation names the program that was
+    /// in front (its file name, never a window title), and so does app.log:
+    /// the user brings that window back and clicks Allow, or clicks Deny.
+    fn allow(&mut self, index: usize) {
+        let asked = self.confirms[index].front.as_ref().map(|front| front.root);
+        if front_unchanged(asked, front_root()) {
+            self.settle(index, true);
+            return;
+        }
+        beep();
+        let confirm = &mut self.confirms[index];
+        let why = front_changed_text(confirm.front.as_ref().map_or("", |front| front.exe.as_str()));
+        log_line(&format!("confirmation {}: {why}", confirm.id));
+        confirm.refuse(why);
     }
 
     /// The X: Quit for the status window, Deny for a confirmation.
@@ -2676,7 +3111,16 @@ impl StatusUi {
         // Nothing may be approved once Drive stopped.
         self.deny_all();
         self.stopped = Some(reason);
+        self.forget_resume_line();
         self.refresh();
+    }
+
+    /// A status line about a Resume that was not taken goes: it is not true
+    /// any more once Drive acts again, or stopped again.
+    fn forget_resume_line(&mut self) {
+        if about_resume(&self.status_text) {
+            self.status_text.clear();
+        }
     }
 
     fn fail(&mut self, message: String) {
@@ -2704,9 +3148,16 @@ impl StatusUi {
             }
         };
         let used: Vec<usize> = self.confirms.iter().map(|c| c.slot).collect();
-        let deadline = Instant::now() + Duration::from_millis(wait);
-        match ConfirmWindow::open(confirm_id.clone(), summary, free_slot(&used), deadline) {
-            Ok(confirm) => self.confirms.push(confirm),
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(wait);
+        let slot = free_slot(&used, &self.freed, now);
+        // Allow answers only while this window is still in front.
+        let front = front_now();
+        match ConfirmWindow::open(confirm_id.clone(), summary, slot, deadline) {
+            Ok(mut confirm) => {
+                confirm.front = front;
+                self.confirms.push(confirm);
+            }
             // A question the user cannot see is a no.
             Err(_) => {
                 let _ = self.commands.send(UiCommand::Confirm {
@@ -2720,10 +3171,22 @@ impl StatusUi {
     /// Closes confirmation `index`, then sends its answer: the window and
     /// PROMPT_OPEN go first, so an approved step is not refused for them.
     fn settle(&mut self, index: usize, approved: bool) {
-        let confirm = self.confirms.remove(index);
+        let confirm = self.take_confirm(index);
         let confirm_id = confirm.id.clone();
         drop(confirm);
         let _ = self.commands.send(UiCommand::Confirm { confirm_id, approved });
+    }
+
+    /// Takes confirmation `index` out of the open ones, for its window to
+    /// close, and notes when its slot was freed: no question opens there
+    /// for [`SLOT_REST`] ([`free_slot`]).
+    fn take_confirm(&mut self, index: usize) -> ConfirmWindow {
+        let confirm = self.confirms.remove(index);
+        let now = Instant::now();
+        self.freed
+            .retain(|&(slot, at)| slot != confirm.slot && now.saturating_duration_since(at) < SLOT_REST);
+        self.freed.push((confirm.slot, now));
+        confirm
     }
 
     fn deny_all(&mut self) {
@@ -2742,7 +3205,7 @@ impl StatusUi {
         while index < self.confirms.len() {
             let left = self.confirms[index].deadline.saturating_duration_since(now);
             if left.is_zero() {
-                drop(self.confirms.remove(index));
+                drop(self.take_confirm(index));
             } else {
                 self.confirms[index].show_countdown(left.as_secs_f64());
                 index += 1;
@@ -3254,12 +3717,39 @@ mod tests {
 
     #[test]
     fn confirmations_take_the_lowest_free_slot_and_never_move() {
-        assert_eq!(free_slot(&[]), 0);
-        assert_eq!(free_slot(&[0]), 1);
-        assert_eq!(free_slot(&[0, 1]), 2);
-        assert_eq!(free_slot(&[1]), 0, "the bottom slot freed up");
-        assert_eq!(free_slot(&[0, 2]), 1);
-        assert_eq!(free_slot(&[2, 0, 1]), 3);
+        let now = Instant::now();
+        assert_eq!(free_slot(&[], &[], now), 0);
+        assert_eq!(free_slot(&[0], &[], now), 1);
+        assert_eq!(free_slot(&[0, 1], &[], now), 2);
+        assert_eq!(free_slot(&[1], &[], now), 0, "the bottom slot freed up");
+        assert_eq!(free_slot(&[0, 2], &[], now), 1);
+        assert_eq!(free_slot(&[2, 0, 1], &[], now), 3);
+    }
+
+    #[test]
+    fn a_question_never_opens_where_one_closed_less_than_three_seconds_before() {
+        // rr2-a-new-question-opens-where-the-last-one-closed: an agent stops
+        // its own question and asks again at once, under a pointer that may
+        // rest on the old Allow.
+        let now = Instant::now() + Duration::from_secs(60);
+        let ago = |ms: u64| now - Duration::from_millis(ms);
+        assert_eq!(free_slot(&[], &[(0, ago(100))], now), 1, "just closed: one slot lower");
+        assert_eq!(free_slot(&[], &[(0, ago(2_999))], now), 1);
+        assert_eq!(
+            free_slot(&[], &[(0, ago(3_000))], now),
+            0,
+            "free again after three seconds"
+        );
+        assert_eq!(free_slot(&[], &[(0, ago(60_000))], now), 0);
+        assert_eq!(free_slot(&[1], &[(0, ago(100))], now), 2);
+        assert_eq!(free_slot(&[0], &[(1, ago(100))], now), 2);
+        assert_eq!(free_slot(&[0, 2], &[(1, ago(5_000))], now), 1);
+        assert_eq!(free_slot(&[0, 1, 2], &[(3, ago(1)), (4, ago(1))], now), 5);
+        assert_eq!(
+            free_slot(&[], &[(0, now + Duration::from_secs(1))], now),
+            1,
+            "freed after now: still resting"
+        );
     }
 
     #[test]
@@ -3564,29 +4054,309 @@ mod tests {
             pid,
             shown: true,
             see_through,
+            ui_access: false,
             rect,
         };
-        // A click-through overlay with other words over the button.
-        assert!(covered(button, &[over(9, true, rect(0, 0, 1920, 1080))], me));
-        assert!(
+        // A click-through overlay with other words over the button: its
+        // program, the nearest first.
+        let screen = rect(0, 0, 1920, 1080);
+        assert_eq!(covered(button, &[over(9, true, screen)], me), Some(9));
+        assert_eq!(
             covered(button, &[over(9, true, rect(180, 120, 50, 50))], me),
+            Some(9),
             "a corner"
+        );
+        assert_eq!(
+            covered(button, &[over(9, true, screen), over(11, true, screen)], me),
+            Some(9)
         );
         // Freefall's own windows (the pill), one that does not show, one
         // beside the button, and an ordinary window, which would take the
         // click itself: none.
-        assert!(!covered(button, &[over(me, true, rect(0, 0, 1920, 1080))], me));
+        assert_eq!(covered(button, &[over(me, true, screen)], me), None);
         let hidden = Above {
             shown: false,
-            ..over(9, true, rect(0, 0, 1920, 1080))
+            ..over(9, true, screen)
         };
-        assert!(!covered(button, &[hidden], me));
-        assert!(
-            !covered(button, &[over(9, true, rect(188, 100, 50, 28))], me),
+        assert_eq!(covered(button, &[hidden], me), None);
+        assert_eq!(
+            covered(button, &[over(9, true, rect(188, 100, 50, 28))], me),
+            None,
             "touching"
         );
-        assert!(!covered(button, &[over(9, false, rect(0, 0, 1920, 1080))], me));
-        assert!(!covered(button, &[], me));
+        assert_eq!(covered(button, &[over(9, false, screen)], me), None);
+        assert_eq!(covered(button, &[], me), None);
+        // rr2-covered-click-refused-under-persistent-overlay: a UIAccess
+        // program's window (the Magnifier's lens), which no window of
+        // Freefall's can rise above, never counts; one below it still does.
+        let lens = Above {
+            ui_access: true,
+            ..over(5, true, screen)
+        };
+        assert_eq!(covered(button, &[lens], me), None);
+        assert_eq!(
+            covered(button, &[lens, over(9, true, rect(90, 90, 20, 20))], me),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn only_a_window_that_can_let_a_click_through_is_see_through() {
+        // rr2-covered-counts-opaque-layered-windows-and-borders.
+        use windows::Win32::UI::WindowsAndMessaging::LWA_COLORKEY;
+        let (layered, transparent) = (WS_EX_LAYERED.0, WS_EX_TRANSPARENT.0);
+        let (alpha, key) = (LWA_ALPHA.0, LWA_COLORKEY.0);
+        assert!(see_through(transparent, None), "click-through");
+        assert!(
+            see_through(layered | transparent, Some(alpha)),
+            "click-through, as the pill"
+        );
+        assert!(
+            see_through(layered, None),
+            "per-pixel alpha: GetLayeredWindowAttributes fails"
+        );
+        assert!(see_through(layered, Some(key)), "a colour key");
+        assert!(see_through(layered, Some(key | alpha)));
+        // One alpha for every pixel, as the Claude desktop app's window
+        // (alpha 255): it takes every click itself.
+        assert!(!see_through(layered, Some(alpha)));
+        assert!(!see_through(layered, Some(0)));
+        // Ordinary windows.
+        assert!(!see_through(0, None));
+        assert!(!see_through(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0, None));
+    }
+
+    #[test]
+    fn a_window_counts_where_it_shows_not_by_its_invisible_borders() {
+        // rr2-covered-counts-opaque-layered-windows-and-borders: on this PC
+        // at 200%, GetWindowRect is 11 pixels wider than the frame on the
+        // left, the right and the bottom.
+        let frame = RECT {
+            left: 239,
+            top: 100,
+            right: 1400,
+            bottom: 1613,
+        };
+        let window = RECT {
+            left: 228,
+            top: 100,
+            right: 1411,
+            bottom: 1624,
+        };
+        assert_eq!(shown_bounds(Some(frame), window), frame);
+        assert_eq!(shown_bounds(None, window), window, "DWM cannot say");
+        assert_eq!(shown_bounds(Some(RECT::default()), window), window, "an empty frame");
+        // Resume just below that frame lies under its invisible border only.
+        let resume = rect(300, 1616, 176, 56);
+        let over = |rect| Above {
+            pid: 9,
+            shown: true,
+            see_through: true,
+            ui_access: false,
+            rect,
+        };
+        assert_eq!(covered(resume, &[over(shown_bounds(Some(frame), window))], 7), None);
+        assert_eq!(
+            covered(resume, &[over(window)], 7),
+            Some(9),
+            "its invisible border counted"
+        );
+    }
+
+    #[test]
+    fn a_see_through_window_that_stays_over_a_button_is_named() {
+        // rr2-covered-click-refused-under-persistent-overlay: a window that
+        // Freefall cannot rise above, or one that puts itself back on top.
+        assert_eq!(
+            stays_over(Some(9), None, false),
+            None,
+            "the raise cleared it: the next click counts"
+        );
+        assert_eq!(
+            stays_over(Some(9), Some(9), false),
+            Some(9),
+            "still over it after the raise"
+        );
+        assert_eq!(stays_over(Some(9), Some(12), false), Some(12), "the one over it now");
+        assert_eq!(
+            stays_over(Some(9), None, true),
+            Some(9),
+            "back on top since the last raise"
+        );
+        assert_eq!(stays_over(None, None, true), None, "gone");
+        assert_eq!(stays_over(None, Some(12), true), Some(12));
+        assert_eq!(
+            stays_over_text("Allow", "Teams.exe", "Close it, or click Deny."),
+            "Allow was not taken: a see-through window of Teams.exe stays over it. Close it, or click Deny."
+        );
+        assert_eq!(
+            stays_over_text("Share", "", "Close it, or click Cancel."),
+            "Share was not taken: a see-through window of another program stays over it. Close it, or click Cancel."
+        );
+    }
+
+    #[test]
+    fn what_a_window_says_about_a_click_not_taken_fits_its_lines() {
+        // Measured with the windows' own fonts at 100% to 200%, with the
+        // longest file name shown: a confirmation's bold line fits its
+        // REFUSAL_LINES lines, and a Resume's the status line.
+        let long = "PowerToys.MousePointerCrosshairsWide.exe";
+        assert_eq!(long.chars().count(), EXE_NAME_MAX);
+        let fits = |text: &str| {
+            [96, 120, 144, 192].into_iter().all(|dpi| {
+                let fonts = Fonts::new(dpi);
+                let inner = scale(CONFIRM_WIDTH, dpi) - 2 * scale(12, dpi);
+                let (w, h) = measure(fonts.bold, text, inner, WRAPPED);
+                w <= inner && h <= REFUSAL_LINES * line_height(fonts.normal)
+            })
+        };
+        for text in [
+            front_changed_text(long),
+            front_changed_text(""),
+            stays_over_text("Allow", long, "Close it, or click Deny."),
+            stays_over_text("Allow", "", "Close it, or click Deny."),
+        ] {
+            assert!(fits(&text), "{text}");
+            assert!(!text.contains(['\u{2013}', '\u{2014}']), "{text}");
+        }
+        let resume = stays_over_text("Resume", long, "Close it, then click Resume.");
+        assert!(status_fits(&resume), "{resume}");
+        assert!(!resume.contains(['\u{2013}', '\u{2014}']), "{resume}");
+    }
+
+    #[test]
+    fn allow_answers_only_while_the_window_asked_about_is_in_front() {
+        // rr2-approval-not-bound-to-front-window (cx2-2): "press w (held:
+        // control)" asked in one Chrome window must not close a tab of the
+        // one the user switched to while the question waited.
+        let (asked, other) = (HWND(8 as *mut _), HWND(16 as *mut _));
+        assert!(front_unchanged(Some(asked), Some(asked)));
+        assert!(!front_unchanged(Some(asked), Some(other)), "another window in front");
+        assert!(!front_unchanged(Some(asked), None), "no window in front now");
+        assert!(
+            front_unchanged(None, Some(other)),
+            "none in front as it was asked: no check"
+        );
+        assert!(front_unchanged(None, None));
+        assert_eq!(
+            front_changed_text("notepad.exe"),
+            "The window in front changed since this question (it was notepad.exe). Click that window, then Allow, \
+             or click Deny."
+        );
+        assert_eq!(
+            front_changed_text(""),
+            "The window in front changed since this question. Click the window that was in front, then Allow, or \
+             click Deny."
+        );
+    }
+
+    #[test]
+    fn a_program_shows_by_its_file_name_only() {
+        assert_eq!(file_name("C:\\Windows\\System32\\notepad.exe"), "notepad.exe");
+        assert_eq!(file_name("C:/Program Files/Teams/ms-teams.exe"), "ms-teams.exe");
+        assert_eq!(file_name("Magnify.exe"), "Magnify.exe");
+        assert_eq!(file_name(""), "");
+        // A direction override would make it read as another name.
+        assert_eq!(file_name("C:\\Users\\x\\photo\u{202E}gpj.exe"), "photogpj.exe");
+        let long = file_name(&format!("C:\\x\\{}.exe", "a".repeat(80)));
+        assert!(long.ends_with("...") && long.chars().count() <= EXE_NAME_MAX, "{long}");
+        // This test program's own name, as Windows gives it.
+        let me = exe_name(std::process::id());
+        assert!(me.starts_with("freefall_windows") && me.ends_with(".exe"), "{me}");
+    }
+
+    #[test]
+    fn an_empty_text_measures_without_a_crash() {
+        // DrawTextW reads the dangling pointer of an empty buffer even for
+        // no characters: an access violation as the status window opened,
+        // its status line still empty.
+        let fonts = Fonts::new(96);
+        assert_eq!(measure(fonts.normal, "", 0, DT_SINGLELINE).0, 0);
+        assert_eq!(measure(fonts.normal, "", status_inner(96), WRAPPED).0, 0);
+        assert!(status_fits(""));
+    }
+
+    #[test]
+    fn the_line_about_a_resume_that_was_not_taken_goes_once_drive_moves_on() {
+        // w32-stale-resume-covered-line, on this test's own windows, which
+        // never show.
+        let (_send_updates, updates) = std::sync::mpsc::channel();
+        let (commands, _commands) = std::sync::mpsc::channel();
+        let mut ui = StatusUi {
+            updates,
+            commands,
+            status: StatusWindow::open().expect("a hidden status window"),
+            pill: PillWindow::open().expect("a hidden pill"),
+            confirms: Vec::new(),
+            freed: Vec::new(),
+            label: String::new(),
+            status_text: String::new(),
+            recipients: String::new(),
+            stopped: None,
+            fatal: None,
+            end: None,
+        };
+        let stuck = stays_over_text("Resume", "Teams.exe", "Close it, then click Resume.");
+        for line in [RESUME_COVERED.to_string(), stuck] {
+            assert!(about_resume(&line), "{line}");
+            ui.stop("Esc pressed twice".into());
+            ui.status_text.clone_from(&line);
+            ui.update(UiUpdate::Resumed);
+            assert!(ui.stopped.is_none());
+            assert_eq!(ui.status_text, "", "Drive acts again: {line}");
+            ui.status_text.clone_from(&line);
+            ui.update(UiUpdate::Stopped("Esc pressed twice".into()));
+            assert_eq!(ui.status_text, "", "Drive stopped again: {line}");
+            ui.update(UiUpdate::Resumed);
+        }
+        // Any other status line stays.
+        for line in ["You took over", STOPPED_HERE, ""] {
+            assert!(!about_resume(line), "{line}");
+            ui.stop("Esc pressed twice".into());
+            line.clone_into(&mut ui.status_text);
+            ui.update(UiUpdate::Resumed);
+            assert_eq!(ui.status_text, line);
+        }
+        // SAFETY: plain queries on this test's own windows.
+        unsafe {
+            assert!(!IsWindowVisible(ui.status.window.hwnd).as_bool(), "never shown");
+            assert!(!IsWindowVisible(ui.pill.window.hwnd).as_bool(), "never shown");
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_consent_windows_buttons_does_not_activate_it() {
+        // w32-consent-first-click-refused-on-activation: activated, it would
+        // come forward under the taskbar and refuse that very click.
+        use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT, HTCLOSE};
+        let not_activated = LRESULT(MA_NOACTIVATE as isize);
+        assert_eq!(consent_activation(HTCLIENT as u16), Some(not_activated));
+        assert_eq!(
+            consent_activation(HTCAPTION as u16),
+            None,
+            "a caption drag activates it"
+        );
+        assert_eq!(consent_activation(HTCLOSE as u16), None);
+        assert_eq!(consent_activation(0xFFFE), None, "HTERROR");
+        // Its window procedure, on this test's own hidden window, and the
+        // default answer: they only say how a click would activate it.
+        let (window, _) = hidden_consent();
+        let answers = |hit: u32| {
+            let lparam = LPARAM((hit | (WM_LBUTTONDOWN << 16)) as isize);
+            let top = WPARAM(window.hwnd.0 as usize);
+            // SAFETY: messages to this test's own hidden window.
+            unsafe {
+                (
+                    SendMessageW(window.hwnd, WM_MOUSEACTIVATE, Some(top), Some(lparam)),
+                    DefWindowProcW(window.hwnd, WM_MOUSEACTIVATE, top, lparam),
+                )
+            }
+        };
+        let (client, default) = answers(HTCLIENT);
+        assert_eq!(client, not_activated);
+        assert_ne!(default, not_activated, "by default a click there activates it");
+        let (caption, default) = answers(HTCAPTION);
+        assert_eq!(caption, default, "the caption keeps the default");
     }
 
     #[test]
