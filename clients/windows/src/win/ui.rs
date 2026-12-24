@@ -4753,7 +4753,7 @@ mod tests {
         assert_eq!(file_name("Magnify.exe"), "Magnify.exe");
         assert_eq!(file_name(""), "");
         // A direction override would make it read as another name.
-        assert_eq!(file_name("C:\\Users\\x\\photo\u{202E}gpj.exe"), "photogpj.exe");
+        assert_eq!(file_name("D:\\Downloads\\photo\u{202E}gpj.exe"), "photogpj.exe");
         let long = file_name(&format!("C:\\x\\{}.exe", "a".repeat(80)));
         assert!(long.ends_with("...") && long.chars().count() <= EXE_NAME_MAX, "{long}");
         // This test program's own name, as Windows gives it.

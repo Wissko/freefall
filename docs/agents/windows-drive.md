@@ -18,11 +18,16 @@ see them over screen sharing or remote desktop.
 
 A small Freefall window at the top centre of the screen asks you, with a
 beep, to **Allow** or **Deny** individual steps. Click to answer. Without an
-answer within its countdown (58 seconds at most) the step is denied. Keys
-the agent holds go up while the window waits and go down again just before
-a step you allow. Press Esc twice or click **Stop** to stop input and
-frames, release held keys and buttons and deny pending confirmations. Only
-you can click **Resume**. If an administrator window has focus, click a
+answer within its countdown (58 seconds at most) the step is denied.
+**Allow** works only while the window that was in front when the question
+appeared is still in front. If you switched windows, click that window
+first (the question names its program), then **Allow**, or click **Deny**.
+Shift, Ctrl, Alt and Win that the agent holds go up while the window waits
+and go down again just before a step you allow. A step that asks while the
+agent holds any other key is denied at once. Press Esc twice or click
+**Stop** to stop input and frames, release held keys and buttons and deny
+pending confirmations. Only you can click **Resume**. Windows running as
+administrator are out of the agent's reach; if one has focus, click a
 normal window first so Freefall can hear Esc. Quit closes the session and
 its brain.
 
@@ -129,8 +134,27 @@ These timings came from a Windows 11 ARM64 desktop at 200% scaling.
   spaces, Return and Space ask for confirmation. In full-screen Drive
   the safety gate cannot see which element has focus.
 - In quoted command strings, `\t` becomes Tab and `\n` becomes a newline.
-  Use `type "C:/temp/notes"` or `type "C:\\temp\\notes"`. JSON needs a
-  second round of escaping for backslashes.
+  Write them that way: a raw Tab or other control character shows written
+  out in the user's confirmation (`\t`, `\u{XXXX}`). Use
+  `type "C:/temp/notes"` or `type "C:\\temp\\notes"`. JSON needs a second
+  round of escaping for backslashes.
+- Across a line that may ask for confirmation, hold only Shift, Ctrl, Alt
+  or Win. Release any other held key first (for example `release return`),
+  or that step is denied without asking: after the user's **Allow**,
+  Freefall would press that key again, and Return would act twice.
+- Windows running as administrator (an elevated Task Manager, an admin
+  terminal, an installer) are out of reach. A line whose keys would go to
+  one in front, or whose click, scroll or held button would land on one,
+  fails with `off_target_window: that window runs as administrator, out of
+  Freefall's reach`, and nothing of it is posted. Click a normal window
+  first, or ask the user to do that step.
+- The user's **Allow** counts only while the window that was in front when
+  the step asked is still in front, since the step acts on whatever is in
+  front when it runs. If the user switched windows meanwhile, their
+  **Allow** is not taken until they bring that window back.
+
+The `freefall_act` tool description gives the same rules for held keys and
+administrator windows.
 
 For example, pass these `lines` to `freefall_act` to focus a field and
 type. Replace the sample coordinates with the field's location.
@@ -168,17 +192,37 @@ is using. Call `freefall_stop` to cancel the task and pending commands.
   another Freefall brain holds the port. Close it, then start the app
   again. Starting the app while it already runs only brings its status
   window back.
-- `Freefall can no longer see Esc twice` means Windows dropped Freefall's
-  input hooks. Drive stays stopped and Resume does nothing: quit Freefall
-  and start it again. Windows can drop them without notice when the PC is
-  very busy; Freefall notices within about two seconds of the agent's next
-  key, click or scroll. Until then Esc twice may not work, but **Stop** and
-  **Quit** in the status window do.
+- `Freefall can no longer see Esc twice` means Windows dropped one of
+  Freefall's input hooks, which it can do without notice when the PC is
+  very busy. Freefall notices within about two seconds of the agent's next
+  key, click or scroll; until then Esc twice may not work, but **Stop** and
+  **Quit** in the status window do. Drive stops, Freefall puts its hooks
+  back, and the status window says "Freefall put its input hooks back.
+  Check that Esc twice works, then click Resume." After the user's
+  **Resume** the agent can act again. Quit Freefall and start it again only
+  when the status window keeps saying "Freefall can no longer see Esc
+  twice, so Drive stays stopped. Quit Freefall and start it again.": after
+  a fourth loss within 10 minutes, when the hooks cannot be put back, or
+  when the hook thread ends.
+- `off_target_window: that window runs as administrator, out of Freefall's
+  reach` means the line's keys would go to a window running as
+  administrator, or its click, scroll or held button would land on one.
+  Nothing of the line was posted. Click a normal window first, or ask the
+  user to do that step.
 - `(denied: ... (not confirmed))` means the step was not approved. If no
   one clicked **Allow** within the countdown (58 seconds at most), the
-  request expired. The status window says when an **Allow** came too late,
-  or when a step was denied without asking because the agent held a mouse
-  button.
+  request expired. The agent sees only `(not confirmed)`; the status window
+  and `app.log` say why when an **Allow** came too late, or when a step was
+  denied without asking because the agent held a mouse button, or a key
+  other than Shift, Ctrl, Alt or Win.
+- "The window in front changed since this question (it was X.exe)" in a
+  confirmation means the step would go to another window than the one in
+  front when it asked. Bring that window back and click **Allow**, or click
+  **Deny**.
+- "Allow was not taken: a see-through window of X.exe stays over it" (or
+  Allow Drive, Share or Resume) means an overlay of that program, such as a
+  screen-sharing toolbar or a pointer highlighter, keeps itself above
+  Freefall's window. Close or pause it and click again, or click **Deny**.
 
 Check the latest entries in `~/.freefall/app.log` (UTC) from PowerShell.
 

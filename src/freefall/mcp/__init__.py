@@ -181,8 +181,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         Make one screen change per call. End with "wait 1500" to "wait 2500",
         then freefall_observe before the next click. In Drive, click the field
         just before type in the same call. In full-screen Drive, text with spaces,
-        Return and Space need user confirmation. In quotes, \t and \n become Tab
-        and newline. Use / or double backslashes in paths."""
+        Return and Space need user confirmation. In Windows Drive, hold only Shift,
+        Ctrl, Alt or Win across a line that asks (any other held key denies it), and
+        lines aimed at a window running as administrator are refused. In quotes,
+        \t and \n become Tab and newline. Use / or double backslashes in paths."""
         return await bridge.call("act", lines=lines)
 
     @m.tool()

@@ -55,9 +55,9 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
-| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
-| Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released. With the app's confirmations, held keys also go up while a question waits and down again just before the step the user approves; a held button makes the question a no at once | core `plan::Held`, `Input::release_all`, `session.rs` (`ask_user`, `press_again`); `keys.rs` |
-| Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop ends unasked (`GetMessageW` returns -1, or a `WM_QUIT` the monitor did not post), or the agent's own tagged keys, buttons and wheels stop coming back through the hooks within 2 s (Windows removed them without notice), the session stops for good | `hooks.rs` (`Heartbeat`), `win/monitor.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
+| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; a line whose keys would go to a window running as administrator (a higher integrity level than Freefall's, read with `OpenProcessToken` and `TokenIntegrityLevel`), or whose click, scroll or held button would land on one, is refused before anything of it is posted; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`, `require_reachable`) |
+| Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released. With the app's confirmations, held Shift, Ctrl, Alt and Win go up while a question waits and down again just before the step the user approves; any other held key (Return, Backspace, a letter) or a held mouse button is let go, and that step is denied at once without asking | core `plan::Held`, `plan::is_modifier`, `Input::release_all`, `session.rs` (`ask_user`, `press_again`); `keys.rs` |
+| Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command. Each hook has its own heartbeat: the agent's tagged key presses must come back through `WH_KEYBOARD_LL` within 2 s, and its button and wheel presses through `WH_MOUSE_LL`; releases are never waited for. When one does not (Windows removed that hook without notice), the session stops as on Esc twice, the app drops its monitor and starts a new one, and the session waits for the user's Resume. Drive stays stopped until Freefall starts again only when the hook loop ends unasked (`GetMessageW` returns -1, or a `WM_QUIT` the monitor did not post), when the hooks cannot be put back, or on a fourth loss within 10 minutes | `hooks.rs` (`Heartbeats`, `Loss`, `Reinstalls`), `win/monitor.rs` (`loss`), `app.rs` (`LossNotice`), core `safety.rs` (`MonitorRestored`), `session.rs` (`poll_user`) |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,
@@ -126,7 +126,10 @@ to `freefall-windows.exe` (the MSI does not ship it yet), and run it. Then:
    counts: the agent's own input is tagged and refused, a message posted or
    sent to the window answers nothing, and nothing counts in the window's
    first half second. Cancel, Esc or the window's X quits, and the brain
-   stops with the app.
+   stops with the app. A click on its buttons or text does not make the
+   window active, so your first click counts even right after a click on
+   the taskbar. After you click another window, Esc reaches it again once
+   you click its title bar.
 3. It opens one Drive session, full screen on display 1. Before the first
    frame it asks, in a window like the consent window, who may receive the
    screen when that set of recipients is new (kept in
@@ -137,40 +140,75 @@ to `freefall-windows.exe` (the MSI does not ship it yet), and run it. Then:
 4. It keeps the session open: a frame every second while idle
    (`--frame-ms`), the brain's commands as they come. A click-through "Drive
    on" pill at the top of the screen and the status window show what happens.
+   When the displays change (docking, a projector, a new resolution),
+   Freefall puts the status window and any open question back on the new
+   main screen, and a status window you minimized comes back at its bottom
+   left when you restore it.
 
 Stop and Resume: Esc twice, or Stop in the status window, stops everything.
 Held keys and buttons are let go, queued commands fail and every open
 confirmation is denied. Nothing runs and no frame is sent until you click
 Resume: nothing the brain or the agent sends can resume. Moving the mouse or
 pressing a key while the agent acts takes over from it. Quit, or closing the
-status window, ends the app and its brain. If Windows drops Freefall's input
-hooks, Esc twice can no longer be seen: Drive stops and stays stopped,
-Resume does nothing, and the status window asks you to quit Freefall and
-start it again. Windows can drop them without notice when the PC is very
-busy: Freefall then notices within about two seconds of the agent's next
-key, click or scroll, whose own input no longer comes back through them.
-Until it does, Esc twice may not work; Stop and Quit in the status window
-always do.
+status window, ends the app and its brain.
+
+Windows can drop one of Freefall's input hooks without notice when the PC
+is very busy. Freefall notices within about two seconds of the agent's next
+key (the keyboard hook) or its next click or scroll (the mouse hook), whose
+own input no longer comes back through that hook. Until it does, Esc twice
+may not work; Stop and Quit in the status window always do. Then Drive
+stops as on Esc twice, Freefall puts its hooks back, and the status window
+says "Freefall put its input hooks back. Check that Esc twice works, then
+click Resume." Resume works again. Drive stays stopped, Resume does nothing
+and the status window asks you to quit Freefall and start it again only
+when the hook thread ends, when the hooks cannot be put back, or on a
+fourth loss within 10 minutes.
 
 Confirmations: when the brain asks before a risky step (pressing Return, or
 typing text with spaces when nothing reports the focused field, for example),
 a small window at the top centre of the screen, just below the pill, says
 what the agent wants to do, with Allow and Deny, and Windows beeps once. A
-long step keeps its start and its end, with a "..." where its middle is cut,
-and a bold line under it says how many characters and line breaks are not
-shown: the step's own text may hold a "...", but it cannot write that line.
-Only your mouse click answers (Enter and Space do nothing), and no answer
-before the countdown ends (58 s at most, ending a little before the brain
-stops waiting, so an Allow the window takes is never too late) is a no. If
-an Allow still arrives too late, the status line says so. While a question
-is on screen nothing is posted, and the agent holds nothing: keys it holds
-go up before the question shows, so your own clicks, scrolls and keys while
-it waits carry none of them, and go down again just before the step you
-approve, which runs as the window describes it (`press delete (held: shift)`
-is still Shift+Delete). A no, no answer, Esc twice or the task's end leaves
-them up. Moving the mouse to answer, or away right after, is no takeover. A
-mouse button the agent holds (a drag) is let go and that step is denied at
-once, since it can no longer run as described: the status line says why.
+question that opens less than 3 s after another one closed does not open
+where that one was but lower, so a pointer still resting on the old Allow
+is not on the new one. The window writes out the control characters the
+step types, where they stand: a Tab as `\t`, a carriage return as `\r`,
+any other control character as `\u{XXXX}`, and a backslash typed before
+one of them as `\\`. Invisible characters (zero-width spaces, direction
+marks) are left out. A long step keeps its start and its end, with a
+"..." where its middle is cut. A bold line under the step says what does
+not show: how many characters the cut hides and, among them, how many line
+breaks and tabs, counted as the step types them (a `\n` or `\t` written in
+the step counts, even when the "..." splits it, `\\n` does not, and real
+line breaks and tabs count too), and how many invisible characters were
+left out, so it can show when nothing is cut ("Not shown: 2 invisible
+characters."). The step's own text may hold a "...", but it cannot write
+that line. Only your mouse click answers (Enter and Space do nothing), and
+no answer before the countdown ends (58 s at most, ending a little before
+the brain stops waiting, so an Allow the window takes is never too late) is
+a no. If an Allow still arrives too late, the status line says so.
+
+Allow counts only while the window that was in front when the question
+showed is still in front: the step acts on whatever window and selection
+are current when it runs, and a key has no point to check. If you switched
+windows meanwhile, a click on Allow is not taken: Windows beeps and a bold
+line names the program that was in front (its file name, never a window
+title). Click that window, then Allow, or click Deny. app.log notes it
+with the confirmation's id. A click inside that window can still change its
+selection or focus, so answer before you work there. Your input while a
+question waits is no takeover, and neither is moving the mouse to answer,
+or away right after.
+
+While a question is on screen nothing is posted, and the agent holds
+nothing. Shift, Ctrl, Alt and Win that the agent holds go up before the
+question shows and go down again just before the step you approve, which
+runs as the window describes it (`press w (held: control)` is still
+Ctrl+W). A no, no answer, Esc twice or the task's end leaves them up. If
+the agent holds any other key when a step asks (Return, Backspace, a
+letter), Freefall lets go of every key it holds and denies that step at
+once without asking: pressing that key again would act a second time, for
+example send a message twice. A mouse button the agent holds (a drag) is
+let go and that step is denied at once too, since it can no longer run as
+described. In both cases the status line says why.
 
 Freefall's own windows are left out of the frames (Windows 10 2004 or later;
 a line of the status window says when Windows refuses), the agent's points
@@ -220,7 +258,9 @@ settings, the HTTP transport and how to time clicks between frames are in
 The app writes its steps and the session's events to
 `%USERPROFILE%\.freefall\app.log`, with times in UTC (over 1 MiB at start, the
 log moves to `app.log.1`). It never writes a frame, a typed text, a say line
-or what a confirmation asks, only the confirmation's id.
+or what a confirmation asks, only the confirmation's id. When a click on
+Allow, Share or Resume is not taken, it names the program involved by its
+file name, never by a window title.
 
 Limits to know:
 
@@ -228,23 +268,46 @@ Limits to know:
   input it injects without Freefall's tag, and that click need not move the
   pointer: one injected while your pointer rests on Allow counts. Such a
   program can also draw over the screen, or bring a Freefall window forward
-  under your pointer. Freefall keeps its windows where they settled (no
-  other program can move them under your pointer), starts the half-second
-  settle again whenever one moves or comes forward, and takes no click on
-  Allow, Share or Resume while a see-through window of another program lies
-  over the button (it brings its own window to the front instead, and the
-  next click counts). The guards (tagged input refused, the half-second
-  settle, no answer by keyboard or by a message posted or sent to the
-  windows) keep the agent out, not every program on the PC.
+  under your pointer. Freefall puts its windows back where they settled
+  when another program moves or resizes them, also when it does so without
+  asking Windows first (`SWP_NOSENDCHANGING`), and starts the half-second
+  settle again whenever one moves or comes forward; such a program can
+  still inject the click itself. The guards (tagged input refused, the
+  half-second settle, no answer by keyboard or by a message posted or sent
+  to the windows) keep the agent out, not every program on the PC.
+- Allow, Share and Resume take no click while a see-through window of
+  another program lies over the button: one that a click can pass through
+  (click-through, colour-keyed, or transparent pixel by pixel). Ordinary
+  windows do not count, nor app windows drawn with one transparency level
+  for the whole window, as Chromium and Electron apps are, nor, when
+  Windows lets Freefall read it, windows of programs with UIAccess
+  (Magnifier, Narrator, Voice Access, the on-screen keyboard). A window
+  counts where its visible frame is, not its invisible resize border.
+  Freefall brings its own window to the front instead, and the next click
+  counts. When it cannot rise above that window, or that window puts itself
+  back on top, the click is not taken and the window names the program (a
+  bold line in a confirmation, a line under the consent text, the status
+  line for Resume), and so does app.log: close or pause that program's
+  overlay and click again, or click Deny or Cancel.
 - Windows can remove Freefall's input hooks without notice when the PC is
   very busy. Freefall notices within about two seconds of the agent's next
-  key, click or scroll and stops Drive for good (quit and start it again);
-  until then Esc twice may not work, but Stop and Quit in the status window
-  do. A program that swallows the agent's last keys or clicks before
-  Freefall sees them (a key remapper) can stop Drive the same way.
-- Windows running as administrator are out of the agent's reach, and Esc
-  twice may not reach Freefall while one of them is in front: click a normal
-  window first.
+  key, click or scroll, stops Drive and puts the hooks back: click Resume
+  once Esc twice works (quit and start it again only after a fourth loss
+  within 10 minutes). Until Freefall notices, Esc twice may not work, but
+  Stop and Quit in the status window do. A keyboard hook lost while the
+  agent only clicks goes unnoticed until the agent's next key. A program
+  that swallows the agent's last keys or clicks before Freefall sees them
+  (a key remapper) stops Drive the same recoverable way.
+- Windows running as administrator (an elevated Task Manager, an admin
+  terminal, an installer) are out of the agent's reach. Drive refuses a
+  whole line aimed at one before anything of it is posted: keys while such
+  a window is in front, or a click, double click, drag start, scroll or
+  held button over one. The agent gets "off_target_window: that window runs
+  as administrator, out of Freefall's reach". A window whose process
+  Freefall cannot read counts as such a window. Letting go of held keys and
+  buttons still goes out. If Freefall itself runs as administrator, those
+  windows are in reach. Esc twice may not reach Freefall while one of them
+  is in front: click a normal window first.
 - Input from a remote-control program such as AnyDesk is not tagged, so it
   counts as yours: its clicks answer Freefall's windows and take over from the
   agent like your own.
