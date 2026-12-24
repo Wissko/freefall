@@ -1,8 +1,10 @@
 # Freefall for Windows
 
 The Windows client: the shared Rust core (`../core`) plus real Windows
-backends. One binary, `freefall-windows`, talks to the brain over the loopback
-WebSocket like the macOS app does.
+backends. The command-line client, `freefall-windows`, talks to the brain over
+the loopback WebSocket like the macOS app does. The Windows app,
+`freefall-app`, keeps a Drive session open for the brain's MCP tools (see
+[Windows app (Drive mode)](#windows-app-drive-mode)).
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
@@ -67,11 +69,11 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+Drive mode needs a consent UI. The headless `freefall-windows` has none, so it
+refuses `--mode drive` (TODO in `clients/core/src/runner.rs`); the Windows app
+below asks for consent in a window of its own. The drive fixes above are
+tested with fakes on any OS and, on the Windows runner, by
+`tests/e2e_windows.rs`; none has run on a real desktop yet.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
@@ -84,6 +86,92 @@ the primary monitor (display 1). At startup, `--private APP` picks the monitor
 showing the largest part of the app's topmost visible window. It stays on
 that monitor for the session. If you move the app to another monitor, start
 a new session there.
+
+## Windows app (Drive mode)
+
+`freefall-app` is a windowed program (no console) that lets the agent behind
+Freefall's MCP tools (`freefall_observe`, `freefall_act`, `freefall_set_mode`
+and the others) use your real mouse and keyboard, with you in charge. The MCP
+servers need no change: they find its brain on the port they already watch
+(`~/.freefall/control-8765.json` for 8765).
+
+```
+freefall-app [--brain ws://127.0.0.1:8765/v1/session] [--frame-ms N] [--seconds N]
+freefall-app --check [--brain URL]
+```
+
+Start: put `freefall-app.exe` in the `bin` folder of a Freefall install, next
+to `freefall-windows.exe` (the MSI does not ship it yet), and run it. Then:
+
+1. It starts its own brain: the bundled one (`brain\python\python.exe`, one
+   folder above `bin`) on the brain port, with a fresh owner token and no
+   console window. That brain serves this app only and stops when the app
+   quits. A launcher's brain is used only if it proves the token the launcher
+   gave the app. The app never shares a Freefall brain someone else runs and
+   never moves to another port, where the MCP servers would not find it. So
+   nothing else may hold port 8765: if a Freefall brain already answers there
+   (the Start menu's "Freefall brain" window, or another `freefall-app`), it
+   says so and exits with code 3; close that one first. If another program
+   holds the port, it names the port and exits with code 1.
+2. It asks for Drive consent in a window of its own: Allow Drive or Cancel.
+   Only a real mouse click on Allow counts: the agent's own input is tagged
+   and refused, and nothing counts in the window's first half second. Cancel,
+   Esc or the window's X quits, and the brain stops with the app.
+3. It opens one Drive session, full screen on display 1. Before the first
+   frame it names who receives the screen and asks Yes or No when that set
+   of recipients is new (kept in `~/.freefall/client-consent.json`, shared
+   with `freefall-windows`). No quits.
+4. It keeps the session open: a frame every second while idle
+   (`--frame-ms`), the brain's commands as they come. A click-through "Drive
+   on" pill at the top of the screen and the status window show what happens.
+
+Stop and Resume: Esc twice, or Stop in the status window, stops everything.
+Held keys and buttons are let go, queued commands fail and every open
+confirmation is denied. Nothing runs and no frame is sent until you click
+Resume: nothing the brain or the agent sends can resume. Moving the mouse or
+pressing a key while the agent acts takes over from it. Quit, or closing the
+status window, ends the app and its brain.
+
+Confirmations: when the brain asks before a risky step (pressing Return, or
+typing text with spaces when nothing reports the focused field, for example),
+a small window at the bottom right says what the agent wants to do, with
+Allow and Deny. Only your mouse click answers (Enter and Space do nothing),
+and no answer before the countdown ends (60 s at most) is a no. While a
+question is on screen nothing is posted, and what the agent held is let go
+before it shows.
+
+Freefall's own windows are left out of the frames (Windows 10 2004 or later;
+the status line says when Windows refuses), the agent's points and keys are
+refused on them, and Private mode never binds Freefall itself.
+
+`--check` prints a plain report and starts, captures and shows nothing: the
+program's path, whether the bundled brain is there, and what holds the brain
+port (free, a Freefall brain, another program). The app has no console, so
+send the report somewhere: `freefall-app --check | Out-String` in PowerShell,
+or `cmd /c "freefall-app --check > check.txt"`. PowerShell's own `>` does not
+wait for a windowed program and captures nothing.
+
+`--seconds N` quits by itself N seconds after you allowed Drive. Exit codes:
+0 when you quit or said no, 1 when Freefall cannot start, 2 for a bad
+argument, 3 when another Freefall's brain holds the port.
+
+The app writes its steps and the session's events to
+`%USERPROFILE%\.freefall\app.log`, with times in UTC (over 1 MiB at start, the
+log moves to `app.log.1`). It never writes a frame, a typed text, a say line
+or what a confirmation asks, only the confirmation's id.
+
+Limits to know:
+
+- Another program running as you can still click Freefall's windows or post
+  messages to them. The guards (tagged input refused, the half-second
+  settle, no answer by keyboard or by a message sent from another thread)
+  keep the agent out, not every program on the PC.
+- Windows running as administrator are out of the agent's reach, and Esc
+  twice may not reach Freefall while one of them is in front: click a normal
+  window first.
+- Input from a remote-control program such as AnyDesk is not tagged, so it
+  counts as yours: its clicks answer Freefall's windows and take over from the
+  agent like your own.
 
 ## Tests
 
