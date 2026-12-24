@@ -159,7 +159,7 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 def test_the_launchers_use_cmd_and_drive_is_optional():
     copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
     assert copied == ["freefall-windows.exe"]
-    optional = SCRIPT.split('if (Test-Path -LiteralPath $App -PathType Leaf) {')[1].split("\n}")[0]
+    optional = SCRIPT.split("if (Test-Path -LiteralPath $App -PathType Leaf) {")[1].split("\n}")[0]
     assert "Copy-Item -LiteralPath $App" in optional and '"HasApp=1"' in optional
     assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
