@@ -203,6 +203,27 @@ def test_plan_lines_parse_and_pass_through_the_gate():
     assert instant.plan(instant.match("scroll up"), 640, 400, (5, 6)) == ["scroll 5 6 0 -360"]
 
 
+@pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
+def test_backspace_goes_out_by_a_name_every_brain_and_client_reads_as_backspace(monkeypatch, platform):
+    # The internal name "delete" is Backspace, but a Windows brain and the
+    # Windows client read a written "delete" as the Delete key: "press
+    # backspace" must never go out as `press delete`.
+    as_brain_host(monkeypatch, platform)
+    for text, line, keys in [
+        ("press backspace", "press backspace", ["delete"]),
+        ("press bksp", "press backspace", ["delete"]),
+        ("press ctrl backspace", "press control+backspace", ["control", "delete"]),
+        ("press del", "press forwarddelete", ["forwarddelete"]),
+        ("press shift+del", "press shift+forwarddelete", ["shift", "forwarddelete"]),
+    ]:
+        assert instant.plan(instant.match(text, platform=platform), 640, 400) == [line], text
+        assert parse_line(line).args["keys"] == keys, text
+    # A written "delete" is the Delete key on Windows and Backspace elsewhere,
+    # as each platform's brain and client read it.
+    delete = "press forwarddelete" if platform == "windows" else "press backspace"
+    assert instant.plan(instant.match("press delete", platform=platform), 640, 400) == [delete]
+
+
 @pytest.mark.parametrize("platform", ["macos", "windows"])
 def test_open_is_a_gated_command(monkeypatch, platform):
     # The client's own platform, with its brain on the same machine.

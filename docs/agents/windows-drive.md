@@ -24,13 +24,16 @@ within its countdown (58 seconds at most) the step is denied. **Allow**
 works only while the window that was in front when the question appeared
 is still in front; a question that appeared while no window was in front
 (the PC locked, for example) is tied to the first window in front after
-it. If you switched windows, a click on **Allow** is not taken and the
+it. A click on **Allow** before that, while a window is in front, is not
+taken and names that window's program; with no window in front at all, it
+counts. If you switched windows, a click on **Allow** is not taken and the
 question then names that window's program: bring it back with its taskbar
 button or Alt+Tab, not a click inside it, then click **Allow**, or click
 **Deny**.
-Shift, Ctrl, Alt and Win that the agent holds go up while the window waits
-and go down again just before a step you allow. A step that asks while the
-agent holds any other key is denied at once. Press Esc twice or click
+Shift, Ctrl, Alt and Win that the agent holds go up while the window
+waits, without opening a menu bar or the Start menu, and go down again
+just before a step you allow. A step that would ask while the agent holds
+any other key is refused without asking. Press Esc twice or click
 **Stop** to stop input and frames, release held keys and buttons and deny
 pending confirmations. Only you can click **Resume**. Windows running as
 administrator are out of the agent's reach; if one has focus, click a
@@ -147,10 +150,23 @@ These timings came from a Windows 11 ARM64 desktop at 200% scaling.
   `type` line's text quoted with these escapes, however the line was
   written: an unquoted `type C:\temp` (a backslash and a t) shows as
   `type "C:\\temp"`.
+- `press delete` or `press del` presses the Delete key (it deletes the
+  next character, or the selected file in Explorer); `press backspace` or
+  `press bksp` presses Backspace. `press shift+delete` deletes past the
+  Recycle Bin, so the step asks first. `press alt` still activates the
+  menu bar of the window in front, and so do `hold alt` and `release alt`
+  with no key between them; `hold win` and `release win` alone open the
+  Start menu. When Freefall lets go of a held Alt or Win itself (for a
+  question, a stop or the end of the act), nothing opens.
 - Across a line that may ask for confirmation, hold only Shift, Ctrl, Alt
-  or Win. Release any other held key first (for example `release return`),
-  or that step is denied without asking: after the user's **Allow**,
-  Freefall would press that key again, and Return would act twice.
+  or Win: after the user's **Allow**, Freefall would press any other held
+  key again, and Return would act twice. Freefall refuses such a step
+  before it asks: the act's result reads `<line> (denied: held_key:
+  release return first. ...)`, with the keys named as the agent wrote them
+  (`hold Enter` gives `enter`). Nothing of the line is posted and the act
+  stops, as for any denial. Send the step again without holding those
+  keys: every act lets go of held keys when it ends, so a `release return`
+  in the next act is harmless but not needed.
 - Windows running as administrator (an elevated Task Manager, an admin
   terminal, an installer) are out of reach. A line whose keys would go to
   one in front, or whose click, scroll or held button would land on one,
@@ -164,8 +180,8 @@ These timings came from a Windows 11 ARM64 desktop at 200% scaling.
   switched windows meanwhile, their **Allow** is not taken until they bring
   that window back.
 
-The `freefall_act` tool description gives the same rules for held keys and
-administrator windows.
+The `freefall_act` tool description gives the same rules for held keys,
+key names and administrator windows.
 
 For example, pass these `lines` to `freefall_act` to focus a field and
 type. Replace the sample coordinates with the field's location.
@@ -224,8 +240,14 @@ is using. Call `freefall_stop` to cancel the task and pending commands.
   one clicked **Allow** within the countdown (58 seconds at most), the
   request expired. The agent sees only `(not confirmed)`; the status window
   and `app.log` say why when an **Allow** came too late, or when a step was
-  denied without asking because the agent held a mouse button, or a key
-  other than Shift, Ctrl, Alt or Win.
+  denied without asking because the agent held a mouse button (a drag) or,
+  rarely, a key the brain did not know was held.
+- `held_key: release return first. In Windows Drive a step that needs the
+  user's yes cannot run while a key other than Shift, Ctrl, Alt or Win is
+  held.` means the step would have asked the user while the agent held
+  that key, named as the agent wrote it. Freefall refused it before asking:
+  nothing of the line was posted and the act stopped. The act's end let go
+  of the key, so send the step again without holding it.
 - "The window in front changed since this question (it was X.exe)" in a
   confirmation means the step would go to another window than the one in
   front when it asked. Bring that window back with its taskbar button or

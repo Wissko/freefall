@@ -394,7 +394,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "repeat":
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":
-        return ["press " + "+".join(intent.keys)]
+        # The internal name "delete" is Backspace, but a Windows brain and the
+        # Windows client read a written "delete" as the Delete key. Every brain
+        # and client reads "backspace" as Backspace.
+        return ["press " + "+".join("backspace" if key == "delete" else key for key in intent.keys)]
     if k == "type":
         return ["type " + quote(intent.text)]
     if k == "open":

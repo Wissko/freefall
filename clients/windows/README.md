@@ -55,8 +55,8 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
-| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; a line whose keys would go to a window running as administrator (a higher integrity level than Freefall's, read with `OpenProcessToken` and `TokenIntegrityLevel`), or whose click, scroll or held button would land on one, is refused before anything of it is posted; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`, `require_reachable`) |
-| Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released. With the app's confirmations, held Shift, Ctrl, Alt and Win go up while a question waits and down again just before the step the user approves; any other held key (Return, Backspace, a letter) or a held mouse button is let go, and that step is denied at once without asking | core `plan::Held`, `plan::is_modifier`, `Input::release_all`, `session.rs` (`ask_user`, `press_again`); `keys.rs` |
+| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; a line whose keys would go to a window running as administrator (a higher integrity level than Freefall's, read with `OpenProcessToken` and `TokenIntegrityLevel`), or whose click, scroll or held button would land on one, is refused before anything of it is posted; punctuation through `VkKeyScanExW` on the foreground layout; key names as the brain reads them on Windows, in background mode too: `delete` and `del` press the Delete key (`VK_DELETE`, an extended key, like `forwarddelete`), `backspace` and `bksp` press Backspace (the Linux client keeps the macOS names, where `delete` is Backspace) | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`, `require_reachable`, `virtual_key`) |
+| Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released. With the app's confirmations, held Shift, Ctrl, Alt and Win go up while a question waits and down again just before the step the user approves; with a mouse button held, the button is let go and the step is denied at once without asking. The brain refuses a step that would ask while the agent holds any other key (Return, Backspace, a letter) before it asks (`held_key`, naming the keys to release); should one still reach the app, every held key is let go and the step is denied at once without asking. When Freefall lets go on its own (a question, Esc twice, a takeover, Stop, a step denied for a held key or button, the task's end, Drive consent off, exit, a line Freefall stops or Windows cuts short), the unassigned virtual key 0xE8 goes down and up, tagged like all Freefall input, just before a held Alt or Win goes up: letting go then opens neither the Start menu nor the menu bar of the window in front. The agent's own `release alt`, `release win` and `release all` lines go out as written, and the heartbeat never waits for the 0xE8 key | core `plan::Held`, `plan::is_modifier`, `Input::release_all`, `session.rs` (`ask_user`, `press_again`); `keys.rs` (`let_go_records`, `mask_lone_taps`); the brain's `server/dispatch.py` (`held_key_refusal`) |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command. Each hook has its own heartbeat: the agent's tagged key presses must come back through `WH_KEYBOARD_LL` within 2 s, and its button and wheel presses through `WH_MOUSE_LL`; releases are never waited for. When one does not (Windows removed that hook without notice), the session stops as on Esc twice, the app drops its monitor and starts a new one, and the session waits for the user's Resume. Drive stays stopped until Freefall starts again only when the hook loop ends unasked (`GetMessageW` returns -1, or a `WM_QUIT` the monitor did not post), when the hooks cannot be put back, or on a fourth loss within 10 minutes | `hooks.rs` (`Heartbeats`, `Loss`, `Reinstalls`), `win/monitor.rs` (`loss`), `app.rs` (`LossNotice`), core `safety.rs` (`MonitorRestored`), `session.rs` (`poll_user`) |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
@@ -146,7 +146,8 @@ to `freefall-windows.exe` (the MSI does not ship it yet), and run it. Then:
    left when you restore it.
 
 Stop and Resume: Esc twice, or Stop in the status window, stops everything.
-Held keys and buttons are let go, queued commands fail and every open
+Held keys and buttons are let go (a held Alt or Win without opening the
+menu bar or the Start menu), queued commands fail and every open
 confirmation is denied. Nothing runs and no frame is sent until you click
 Resume: nothing the brain or the agent sends can resume. Moving the mouse or
 pressing a key while the agent acts takes over from it. Quit, or closing the
@@ -172,10 +173,13 @@ Allow takes a click only once your pointer moved onto it after it appeared
 there: a click from a pointer that was already resting where Allow
 appeared, on the Allow of a question that just closed for example, is not
 taken. Windows beeps and a bold line says "Move the pointer onto Allow,
-then click it." A question that opens less than 3 s after another one
-closed also takes another slot, lower where the screen has room; the
-slots that do not fit all open at the bottom of the screen. A step that
-types shows its text in quotes, however the agent wrote it, with the
+then click it." When a bold line makes the window taller and Allow moves
+down, move the pointer onto Allow again before you click; at the bottom
+of the screen the window grows upward, Allow stays where it was, and your
+earlier move still counts. A question that opens less than 3 s after
+another one closed also takes another slot, lower where the screen has
+room; the slots that do not fit all open at the bottom of the screen. A
+step that types shows its text in quotes, however the agent wrote it, with the
 command language's escapes: `\t` is a Tab, `\n` a Return and `\\` a
 backslash, so `type "C:\\temp"` types the path `C:\temp`, and
 `type "C:\temp"` types `C:`, a Tab, then `emp`. The window writes out the
@@ -205,25 +209,34 @@ title). Bring it back with its taskbar button or Alt+Tab, not a click
 inside it, then click Allow, or click Deny: a click inside it could select
 another tab, row, file or field, and the step would act on that. A
 question that showed while no window was in front (the PC locked, or a UAC
-prompt on screen) is tied to the first window in front after it; a click
-on its Allow before then is not taken, and the bold line names the
-program in front now: click Allow again if the step is for it, or click
-Deny. app.log notes each of these with the confirmation's id. A click
-inside the window can still change its selection or focus, so answer
-before you work there. Your input while a question waits is no takeover,
-and neither is moving the mouse to answer, or away right after.
+prompt on screen) is tied to the first window in front after it, which
+Freefall checks ten times a second; from then on, Allow counts only while
+that window is in front. A click on its Allow before then, while a window
+is in front, is not taken: it ties the question to that window, and a bold
+line names that program. Click Allow again if the step is for it, or click
+Deny. If no window at all is in front when you click Allow before then,
+the click counts: there is no window to tie the question to, and the step
+acts on whatever is in front when it runs. app.log notes each click this
+paragraph says is not taken, with the confirmation's id. A click inside
+the window can still change its selection or focus, so answer before you
+work there. Your input while a question waits is no takeover, and neither
+is moving the mouse to answer, or away right after.
 
 While a question is on screen nothing is posted, and the agent holds
 nothing. Shift, Ctrl, Alt and Win that the agent holds go up before the
-question shows and go down again just before the step you approve, which
-runs as the window describes it (`press w (held: control)` is still
-Ctrl+W). A no, no answer, Esc twice or the task's end leaves them up. If
-the agent holds any other key when a step asks (Return, Backspace, a
-letter), Freefall lets go of every key it holds and denies that step at
-once without asking: pressing that key again would act a second time, for
-example send a message twice. A mouse button the agent holds (a drag) is
-let go and that step is denied at once too, since it can no longer run as
-described. In both cases the status line says why.
+question shows (Alt and Win without opening the menu bar or the Start
+menu) and go down again just before the step you approve, which runs as
+the window describes it (`press w (held: control)` is still Ctrl+W). A no,
+no answer, Esc twice or the task's end leaves them up. A step that would
+ask while the agent holds any other key (Return, Backspace, a letter) is
+refused by the brain before it asks, and the agent reads which keys to
+release (`held_key: release return first. ...`): pressing that key again
+after your Allow would act a second time, for example send a message
+twice. Should such a step still reach the app, Freefall lets go of every
+key it holds and denies the step at once without asking. A mouse button
+the agent holds (a drag) is let go and that step is denied at once too,
+since it can no longer run as described. When the app denies a step this
+way, the status line says why.
 
 Freefall's own windows are left out of the frames (Windows 10 2004 or later;
 a line of the status window says when Windows refuses), the agent's points
