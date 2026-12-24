@@ -4,6 +4,12 @@
 //! Defaults are the safe ones: dry-run mode (plan, post nothing), full-screen
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
+//!
+//! A client with an app UI (`ClientConfig::confirm_ui`, the persistent app in
+//! `app`) shows each confirmation to the user and answers it with
+//! [`Client::answer_confirm`]; the UI learns what to show from
+//! [`Client::take_app_events`]. Only the app's own controls resume a stop,
+//! change Drive consent or answer a confirmation: nothing the brain sends can.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -28,7 +34,14 @@ pub struct ClientConfig {
     pub mode: Mode,
     pub scope: CaptureScope,
     pub drive_consent: bool,
+    /// What a client without UI answers to every confirmation.
     pub confirm: ConfirmPolicy,
+    /// An app UI answers confirmations: each `confirm.request` waits as a
+    /// [`PendingConfirm`] ([`AppEvent::Confirm`]) for [`Client::answer_confirm`]
+    /// instead of the `confirm` policy's answer at once. Anything but the
+    /// user's yes is a no: no answer in time, Esc twice, Stop, a takeover, the
+    /// task's end, the client's end.
+    pub confirm_ui: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -46,6 +59,7 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            confirm_ui: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
         }
@@ -84,6 +98,75 @@ fn another_freefall(error: String) -> String {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+
+/// Where the OS pointer is now (global points), for `client.state`.
+pub type PointerSource = Box<dyn FnMut() -> Option<Point>>;
+
+/// The longest a confirmation waits for the user, as long as the brain itself
+/// waits (it sends `countdown_s` 60): a shorter countdown wins.
+pub const CONFIRM_WAIT_MAX_S: f64 = 60.0;
+
+/// The error a command gets when the brain sent it before it heard that the
+/// user took over: it never runs.
+pub const TOOK_OVER_ERROR: &str = "the user took over";
+
+/// Why a stop latched or a confirmation closed, in the words the app UI shows.
+pub mod reasons {
+    pub const ESC_TWICE: &str = "Esc pressed twice";
+    pub const STOP: &str = "Stop pressed";
+    pub const TOOK_OVER: &str = "you took over";
+    pub const TASK_ENDED: &str = "the task ended";
+    pub const TIMED_OUT: &str = "no answer in time";
+    pub const APPROVED: &str = "you approved";
+    pub const DECLINED: &str = "you declined";
+    /// A yes while stopped counts as a no.
+    pub const STOPPED: &str = "Freefall is stopped";
+    pub const CLOSED: &str = "the session ended";
+}
+
+/// A `confirm.request` the app UI shows until the user answers or it closes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingConfirm {
+    pub confirm_id: String,
+    pub cmd_id: Option<String>,
+    /// What the brain wants to do: the line, its target, the keys held.
+    pub summary: String,
+    /// Seconds the user has to answer: the brain's countdown, at most
+    /// [`CONFIRM_WAIT_MAX_S`]. No answer in time is a no.
+    pub countdown_s: f64,
+}
+
+/// What the app UI shows, oldest first ([`Client::take_app_events`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppEvent {
+    /// The brain's label: Thinking, Working, Waiting for you, Listening, Paused.
+    Label(String),
+    /// A `say` line for the user.
+    Say(String),
+    /// An error the brain reported, in its words.
+    Error(String),
+    /// The brain asks before an action: show it until it closes.
+    Confirm(PendingConfirm),
+    /// A confirmation was answered or ended; anything but the user's yes is a no.
+    ConfirmClosed {
+        confirm_id: String,
+        approved: bool,
+        reason: String,
+    },
+    /// Esc twice or Stop: nothing runs until the user resumes in the app.
+    Stopped { reason: String },
+    /// The user resumed after a stop.
+    Resumed,
+    /// The user's own input took over while the agent acted.
+    TookOver,
+}
+
+/// A confirmation waiting for the user, and when no answer becomes a no.
+struct Pending {
+    confirm: PendingConfirm,
+    /// On the session clock ([`Client::now`]).
+    deadline: f64,
+}
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
@@ -151,11 +234,33 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// Confirmations the app UI shows (`confirm_ui`), oldest first.
+    pending: Vec<Pending>,
+    /// What the app UI has not taken yet.
+    events: Vec<AppEvent>,
+    /// The user took over (a `user-input` NACK went out). Until the brain says
+    /// Paused or Listening, commands it sent before it heard fail without
+    /// running and every confirmation is a no, as in the Mac app.
+    takeover_pending: bool,
+    /// The brain's label is Thinking or Working: in Drive the user's input
+    /// takes over between commands too, as on macOS.
+    planning: bool,
+    /// The held keys and drive consent the brain last heard of.
+    state_sent: (Vec<String>, bool),
+    /// Where the agent last moved the pointer in Drive (global points).
+    pointer: Option<Point>,
+    pointer_source: Option<PointerSource>,
+    /// Why the connection to the brain ended, once a send or receive failed.
+    closed: Option<String>,
+    /// A command batch finished (its results went out, nothing is queued)
+    /// since the last `batch_finished`.
+    batch_done: bool,
 }
 
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
+        let consent = cfg.drive_consent;
         Client {
             cfg,
             t,
@@ -180,6 +285,16 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            pending: Vec::new(),
+            events: Vec::new(),
+            takeover_pending: false,
+            planning: false,
+            // What session.create tells the brain: nothing held yet.
+            state_sent: (Vec::new(), consent),
+            pointer: None,
+            pointer_source: None,
+            closed: None,
+            batch_done: false,
         }
     }
 
@@ -191,10 +306,33 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
+    /// Esc twice or Stop latched and the user has not resumed: nothing runs,
+    /// no frame goes out, every confirmation is a no.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
-        self.t.send_text(text)
+        let sent = self.t.send_text(text);
+        self.note_transport(sent)
+    }
+
+    /// A send or receive that failed ends the connection: keep why, so the
+    /// app loop can tell a closed brain from any other error.
+    fn note_transport<V>(&mut self, r: Result<V, String>) -> Result<V, String> {
+        if let Err(e) = &r
+            && self.closed.is_none()
+        {
+            self.closed = Some(e.clone());
+        }
+        r
+    }
+
+    /// Why the connection to the brain ended, once it has.
+    pub(crate) fn closed_reason(&self) -> Option<&str> {
+        self.closed.as_deref()
     }
 
     fn binding(&self) -> Option<TargetBinding> {
@@ -320,8 +458,10 @@ impl<T: Transport> Client<T> {
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
-        self.t
-            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+        let sent = self
+            .t
+            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg));
+        self.note_transport(sent)?;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,
@@ -395,11 +535,15 @@ impl<T: Transport> Client<T> {
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let received = self.t.recv(timeout);
+        let text = match self.note_transport(received)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
-            Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
+            Some(Incoming::Closed) => {
+                let why = closed(self.t.close_reason());
+                return self.note_transport(Err(why));
+            }
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
@@ -411,32 +555,40 @@ impl<T: Transport> Client<T> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
+                self.labels.push(l.label.clone());
+                self.events.push(AppEvent::Label(l.label.clone()));
+                self.planning = matches!(l.label.as_str(), "Thinking" | "Working");
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    // The brain stopped what the user took over from, and
+                    // nothing it asked waits for an answer any more.
+                    self.takeover_pending = false;
+                    self.deny_confirms(reasons::TASK_ENDED)?;
                 }
-                self.labels.push(l.label.clone());
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                self.events.push(AppEvent::Say(s.text.clone()));
+            }
+            BrainEvent::Error(e) => {
+                self.log.push(format!("brain error {}: {}", e.code, e.message));
+                let words = if e.message.is_empty() { &e.code } else { &e.message };
+                self.events.push(AppEvent::Error(words.clone()));
+            }
             BrainEvent::Commands(c) => {
+                if self.takeover_pending && !self.stopped {
+                    // Sent before the brain heard of the takeover: never run.
+                    self.refuse(c.cmds.iter().map(|w| w.cmd_id.clone()), TOOK_OVER_ERROR);
+                    return self.send_results();
+                }
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
-            BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
-            }
+            BrainEvent::ConfirmRequest(r) => self.ask_user(r)?,
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
@@ -496,7 +648,27 @@ impl<T: Transport> Client<T> {
         }
         let results = std::mem::take(&mut self.finished);
         self.results.extend(results.iter().cloned());
+        // The app loop sends a frame right after a batch: the brain sees what it did.
+        self.batch_done |= self.queue.is_empty();
         self.send(ev::COMMAND_RESULTS, &CommandResults { results })
+    }
+
+    /// Fail `cmd_ids` with `error`; none of them runs.
+    fn refuse(&mut self, cmd_ids: impl IntoIterator<Item = String>, error: &str) {
+        let at = self.now();
+        self.finished.extend(cmd_ids.into_iter().map(|cmd_id| CommandResult {
+            cmd_id,
+            ok: false,
+            at,
+            error: Some(error.into()),
+            observed: None,
+        }));
+    }
+
+    /// A command batch finished since the last call (its results went out and
+    /// nothing is queued): the app loop sends a frame right after it.
+    pub(crate) fn batch_finished(&mut self) -> bool {
+        std::mem::take(&mut self.batch_done)
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
@@ -529,12 +701,14 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        // The mode this line runs in: a dry-run line in an acting session is
+        // planned and posts nothing, as the Mac client simulates it.
+        let mode = safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         if line.is_element() {
-            return self.run_element(c, &line);
+            return self.run_element(c, &line, mode);
         }
         if matches!(&line, Line::Release { key } if key == "all") {
-            if self.cfg.mode == Mode::DryRun {
+            if mode == Mode::DryRun {
                 return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
             }
             // The brain's own `release all` ends a drag where the pointer is.
@@ -542,7 +716,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target);
+            return self.open(target, mode);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
@@ -552,12 +726,17 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
-            Ok(via) => Ok(json!({ "via": via })),
+        match self.b.input.post(&events, mode, target) {
+            Ok(via) => {
+                if mode == Mode::Drive {
+                    self.note_pointer(&events);
+                }
+                Ok(json!({ "via": via }))
+            }
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
                 // the agent still holds before reporting the failure.
@@ -566,7 +745,7 @@ impl<T: Transport> Client<T> {
                     self.log.push(format!("released after a failed post: {released:?}"));
                 }
                 if self.cfg.platform.as_deref() == Some("windows")
-                    && self.cfg.mode == Mode::Background
+                    && mode == Mode::Background
                     && e == "off_target_window"
                     && let Some(hint) = refusal_hint(&events)
                 {
@@ -632,20 +811,20 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&self, name: &str, mode: Mode) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
         {
             return Err("off_target_app".into());
         }
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+    fn run_element(&mut self, c: &WireCommand, line: &Line, mode: Mode) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -693,7 +872,7 @@ impl<T: Transport> Client<T> {
         // action (or Press on a text field, which focuses) is refused
         // recoverably so the planner can use coordinates or ask for Drive.
         // Dry-run above already planned it without posting anything.
-        if self.cfg.mode == Mode::Background
+        if mode == Mode::Background
             && (matches!(action, AxAction::Focus)
                 || (matches!(action, AxAction::Press)
                     && matches!(current.role.as_str(), "field" | "combobox" | "document")))
@@ -704,7 +883,7 @@ impl<T: Transport> Client<T> {
             );
         }
         let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
-        if self.cfg.mode == Mode::DryRun {
+        if mode == Mode::DryRun {
             let verb = match action {
                 AxAction::Press => "press",
                 AxAction::Focus => "focus",
@@ -717,43 +896,62 @@ impl<T: Transport> Client<T> {
     }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the
-    /// session for good; other user input NACKs what is in flight.
+    /// session until the user resumes in the app; other user input NACKs what
+    /// is in flight.
     ///
     /// Takeover follows the macOS client: it applies while commands are in
-    /// flight or the agent holds a key or button, and not in background or
-    /// guide mode (the user keeps working elsewhere there). Esc twice applies
-    /// in every mode. Both let go of whatever the agent holds.
+    /// flight or the agent holds a key or button (in Drive also while the
+    /// brain plans the next step: Thinking, Working), and not in background
+    /// or guide mode (the user keeps working elsewhere there). Once the user
+    /// took over or stopped, more of their input is no second takeover. Esc
+    /// twice applies in every mode, always. Both let go of whatever the agent
+    /// holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let planning = self.planning && self.cfg.mode == Mode::Drive;
+        let acting = planning || !self.queue.is_empty() || !self.b.input.held().is_empty();
+        let busy = interrupts && !self.stopped && !self.takeover_pending && acting;
         let d = self.arbiter.observe(e, busy);
-        let scope = match d {
-            Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
-            Decision::KillAll => {
-                self.stopped = true;
-                NackScope::Escape
+        match d {
+            Decision::Ignore => {}
+            Decision::Interrupt => self.halt(NackScope::UserInput, reasons::TOOK_OVER)?,
+            Decision::KillAll => self.halt(NackScope::Escape, reasons::ESC_TWICE)?,
+        }
+        Ok(d)
+    }
+
+    /// Stop what is in flight: let go of held input, fail the queued commands,
+    /// NACK them with `scope`, and deny every waiting confirmation. `Escape`
+    /// (Esc twice, Stop) also latches the stop until [`Client::resume_input`];
+    /// `UserInput` (a takeover) refuses what the brain still sends until it
+    /// says Paused or Listening.
+    fn halt(&mut self, scope: NackScope, why: &str) -> Result<(), String> {
+        if scope == NackScope::Escape {
+            if !self.stopped {
+                self.events.push(AppEvent::Stopped { reason: why.into() });
             }
-        };
+            self.stopped = true;
+        } else {
+            self.takeover_pending = true;
+            self.events.push(AppEvent::TookOver);
+        }
+        self.planning = false;
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
-        let at = self.now();
-        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
-            cmd_id: id.clone(),
-            ok: false,
-            at,
-            error: Some("bad_command: interrupted by the user".into()),
-            observed: None,
-        }));
+        self.refuse(cmd_ids.clone(), "bad_command: interrupted by the user");
         let nack = InputNack {
             scope,
             cmd_ids,
             released,
         };
-        self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
-        Ok(d)
+        let mut sent = self.send(ev::INPUT_NACK, &nack);
+        if sent.is_ok() {
+            sent = self.send_results();
+        }
+        // Every waiting question is a no, also when the brain is gone: the UI closes it.
+        let denied = self.deny_confirms(why);
+        sent.and(denied)
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the
@@ -773,16 +971,187 @@ impl<T: Transport> Client<T> {
         self.send(ev::CLIENT_STATE, &state)
     }
 
+    /// The app's Stop button: exactly what Esc twice does. Nothing runs until
+    /// [`Client::resume_input`]; held input is let go, queued commands fail,
+    /// the brain gets an `escape` NACK and every waiting confirmation is a no.
+    pub fn stop_by_user(&mut self) -> Result<(), String> {
+        self.arbiter.kill.trigger(reasons::STOP);
+        self.halt(NackScope::Escape, reasons::STOP)
+    }
+
+    /// Lift the stop after Esc twice or Stop, and start the kill switch over.
+    /// Only the user's own action in the app calls this, never anything the
+    /// brain sends (as on macOS).
+    pub fn resume_input(&mut self) {
+        self.arbiter.kill.reset();
+        if std::mem::replace(&mut self.stopped, false) {
+            self.events.push(AppEvent::Resumed);
+        }
+    }
+
+    /// The user turned Drive consent on or off in the app. From now on drive
+    /// lines run only with it (`check_mode`), and turning it off lets go of
+    /// what the agent holds. The brain hears it at once in `client.state`;
+    /// off while it drives, it stops and drops to dry-run.
+    pub fn set_drive_consent(&mut self, on: bool) -> Result<(), String> {
+        self.cfg.drive_consent = on;
+        if !on {
+            let released = self.release_input();
+            if !released.is_empty() {
+                self.log.push(format!("released when Drive consent ended: {released:?}"));
+            }
+        }
+        self.report_state(true).map(|_| ())
+    }
+
+    /// The user's answer from the app UI. Ok(false): no such confirmation
+    /// waits (unknown, answered, or out of time, which is a no). While stopped,
+    /// or after a takeover, a yes counts as a no.
+    pub fn answer_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
+        let Some(i) = self.pending.iter().position(|p| p.confirm.confirm_id == confirm_id) else {
+            return Ok(false);
+        };
+        if self.pending[i].deadline <= self.now() {
+            self.expire_confirms()?;
+            return Ok(false);
+        }
+        let (yes, why) = if !approved {
+            (false, reasons::DECLINED)
+        } else if self.stopped {
+            (false, reasons::STOPPED)
+        } else if self.takeover_pending {
+            (false, reasons::TOOK_OVER)
+        } else {
+            (true, reasons::APPROVED)
+        };
+        let p = self.pending.remove(i);
+        self.close_confirm(p.confirm.confirm_id, yes, why)?;
+        Ok(true)
+    }
+
+    /// Confirmations whose time is up are a no, as the brain counts no answer.
+    pub fn expire_confirms(&mut self) -> Result<(), String> {
+        let now = self.now();
+        let pending = std::mem::take(&mut self.pending);
+        let (over, waiting): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|p| p.deadline <= now);
+        self.pending = waiting;
+        let mut result = Ok(());
+        for p in over {
+            result = result.and(self.close_confirm(p.confirm.confirm_id, false, reasons::TIMED_OUT));
+        }
+        result
+    }
+
+    /// Everything the app UI has not shown yet, oldest first.
+    pub fn take_app_events(&mut self) -> Vec<AppEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Where the OS pointer is, for `client.state`. Without one the state
+    /// names where the agent last moved the pointer.
+    pub fn set_pointer_source(&mut self, source: PointerSource) {
+        self.pointer_source = Some(source);
+    }
+
+    /// A `confirm.request`. Without a UI the policy answers at once (deny by
+    /// default). With one it waits for the user: the brain's countdown, never
+    /// over a minute. While stopped or after a takeover it is a no at once.
+    fn ask_user(&mut self, r: &ConfirmRequest) -> Result<(), String> {
+        let held_back = self.stopped || self.takeover_pending;
+        if !self.cfg.confirm_ui || held_back {
+            let approved = !self.cfg.confirm_ui && self.cfg.confirm == ConfirmPolicy::Approve && !held_back;
+            self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+            return self.send(
+                ev::CONFIRM_REPLY,
+                &ConfirmReply {
+                    confirm_id: r.confirm_id.clone(),
+                    approved,
+                },
+            );
+        }
+        if self.pending.iter().any(|p| p.confirm.confirm_id == r.confirm_id) {
+            return Ok(()); // asked again: the first question stands
+        }
+        // No usable countdown (NaN) waits the longest; one already over is a no.
+        let wait = r.countdown_s.min(CONFIRM_WAIT_MAX_S).max(0.0);
+        let confirm = PendingConfirm {
+            confirm_id: r.confirm_id.clone(),
+            cmd_id: r.cmd_id.clone(),
+            summary: r.summary.clone(),
+            countdown_s: wait,
+        };
+        self.log.push(format!("confirm asked: {}", r.summary));
+        self.pending.push(Pending {
+            confirm: confirm.clone(),
+            deadline: self.now() + wait,
+        });
+        self.events.push(AppEvent::Confirm(confirm));
+        Ok(())
+    }
+
+    /// Tell the UI and the brain the confirmation is closed. The UI hears of
+    /// it even when the reply cannot go out (the brain is gone).
+    fn close_confirm(&mut self, confirm_id: String, approved: bool, why: &str) -> Result<(), String> {
+        self.log.push(format!("confirm {approved:?}: {why}"));
+        self.events.push(AppEvent::ConfirmClosed {
+            confirm_id: confirm_id.clone(),
+            approved,
+            reason: why.into(),
+        });
+        self.send(ev::CONFIRM_REPLY, &ConfirmReply { confirm_id, approved })
+    }
+
+    /// Every confirmation still waiting is a no.
+    pub(crate) fn deny_confirms(&mut self, why: &str) -> Result<(), String> {
+        let mut result = Ok(());
+        for p in std::mem::take(&mut self.pending) {
+            result = result.and(self.close_confirm(p.confirm.confirm_id, false, why));
+        }
+        result
+    }
+
+    /// `client.state` with the held keys and drive consent when either changed
+    /// since the brain last heard of them (always with `force`); returns
+    /// whether one went out. The front app stays unnamed: only the target's
+    /// name may ever be sent, and the app does not read which app is in front.
+    pub(crate) fn report_state(&mut self, force: bool) -> Result<bool, String> {
+        let now = (self.b.input.held(), self.cfg.drive_consent);
+        if !force && now == self.state_sent {
+            return Ok(false);
+        }
+        let read = self.pointer_source.as_mut().and_then(|source| source());
+        let state = ClientState {
+            held: now.0.clone(),
+            frontmost_app: None,
+            pointer: read.or(self.pointer).unwrap_or(Point { x: 0.0, y: 0.0 }),
+            drive_consent: Some(now.1),
+        };
+        self.send(ev::CLIENT_STATE, &state)?;
+        self.state_sent = now;
+        Ok(true)
+    }
+
+    /// In Drive the agent's moves move the real pointer: keep the last one.
+    fn note_pointer(&mut self, events: &[plan::PlannedEvent]) {
+        let moved = events.iter().rev().find_map(|e| match e {
+            plan::PlannedEvent::MouseMove { x, y } => Some(Point { x: *x, y: *y }),
+            _ => None,
+        });
+        self.pointer = moved.or(self.pointer);
+    }
+
     /// The CLI prints these once at exit, after releasing input.
     pub fn refusal_hints(&self) -> impl Iterator<Item = String> + '_ {
         self.refusals.iter().map(|r| format!("{}: {}", r.cmd_id, r.hint))
     }
 }
 
-/// Exit, an error or a panic: never leave a key or button down.
+/// Exit, an error or a panic: never leave a key or button down, nor the
+/// brain waiting on a question nobody can answer any more.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+        let _ = self.deny_confirms(reasons::CLOSED);
     }
 }
 
