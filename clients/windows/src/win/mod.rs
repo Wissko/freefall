@@ -7,6 +7,7 @@ pub mod input;
 pub mod jpeg;
 pub mod monitor;
 pub mod probe;
+pub mod ui;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
