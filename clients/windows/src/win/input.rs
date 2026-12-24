@@ -4,7 +4,10 @@
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
-//! and released (`keys::drive`, `Input::release_all`). Drive input never
+//! and released (`keys::drive`, `Input::release_all`, `Input::let_go`).
+//! When Freefall lets go on its own (a stop, a question), a held Alt or Win
+//! goes up after the mask key (`keys::mask_lone_taps`), so letting go opens
+//! neither the Start menu nor a menu bar. Drive input never
 //! lands on Freefall's own windows (`keys::require_off_own_windows`), nor
 //! on a window that runs as administrator (`keys::require_reachable`):
 //! Windows would drop it while SendInput counts it as sent. Nothing is
@@ -293,7 +296,8 @@ fn send_input(records: &[Record]) -> usize {
 /// accepted. The keys, buttons and wheels they press must come back through
 /// their own input hook ([`monitor::note_posted`], `keys::presses`): Windows
 /// may have removed one silently. The releases `keys::drive` sends on its
-/// way out press nothing, so nothing of them is waited for.
+/// way out press nothing (`keys::presses` leaves out their mask key), so
+/// nothing of them is waited for.
 fn send(records: &[Record]) -> usize {
     let sent_at = monitor::clock();
     let sent = send_input(records);
@@ -445,6 +449,10 @@ impl Input for WinInput {
         self.release_with(keys::release_records)
     }
 
+    /// Freefall's own let-go (a stop, a question, the app's end): a held
+    /// button goes back to where it went down first, and a held Alt or Win
+    /// goes up after the mask key (`keys::let_go_records`). `release_all` is
+    /// the agent's own `release all` line, which lets go only as asked.
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_with(keys::let_go_records)
     }
@@ -463,9 +471,10 @@ impl WinInput {
         let records = records_for(&self.held, screen, &layout_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
-        // Never waited for by the heartbeat: letting go goes out wherever it
-        // lands, a window running as administrator included, whose input
-        // never reaches the hooks.
+        // Never waited for by the heartbeat: letting go, the mask key before
+        // a held Alt or Win included, goes out wherever it lands, a window
+        // running as administrator included, whose input never reaches the
+        // hooks.
         if send_input(&records) < records.len() {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
@@ -509,5 +518,27 @@ mod tests {
             None,
             "no such process: counted as higher"
         );
+    }
+
+    #[test]
+    fn the_mask_key_goes_out_tagged_like_every_record() {
+        // Freefall's own let-go taps the mask key before a held Alt or Win
+        // goes up (keys::mask_lone_taps). Tagged, the input hooks take it for
+        // Freefall's own: no takeover, no Esc. Only the record is built here;
+        // nothing is sent.
+        for flags in [0, keys::KEYEVENTF_KEYUP] {
+            let record = input(&Record::Key {
+                vk: keys::VK_MASK,
+                scan: 0,
+                flags,
+            })
+            .expect("a key record");
+            assert_eq!(record.r#type, INPUT_KEYBOARD);
+            // SAFETY: a keyboard record, so `ki` is the member written.
+            let ki = unsafe { record.Anonymous.ki };
+            assert_eq!(ki.wVk, VIRTUAL_KEY(0xE8));
+            assert_eq!(ki.dwFlags, KEYBD_EVENT_FLAGS(flags));
+            assert_eq!(ki.dwExtraInfo, EXTRA_INFO);
+        }
     }
 }

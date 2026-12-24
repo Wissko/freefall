@@ -11,6 +11,16 @@
 //! SendInput posts system input: it moves the user's pointer and goes to the
 //! foreground window. Freefall uses it only in drive mode. Background mode
 //! acts through UI Automation patterns on the bound target instead.
+//!
+//! Key names mean what the brain reads them as on Windows (`normalize_key` in
+//! `src/freefall/act/keys.py`): `delete` and `del` are the Delete key, like
+//! `forwarddelete`, and `backspace` and `bksp` are Backspace. The Linux client
+//! keeps the macOS names on purpose: `delete` is Backspace there.
+//!
+//! When Freefall lets go of a held Alt or Win key on its own (a stop, a
+//! question), the mask key goes down and up first ([`mask_lone_taps`]), so
+//! letting go opens neither the Start menu nor the menu bar of the window in
+//! front.
 
 use freefall_client_core::lines::Button;
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -45,9 +55,13 @@ pub fn wheel_units(lines: i64) -> Option<i16> {
 /// Ctrl for `hold control`) is told apart from the other side.
 pub const MODIFIER_VKS: [u16; 8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
 
+/// Key names to virtual keys. On Windows the brain reads `delete` and `del`
+/// as the Delete key (`forwarddelete`, its own name for it) and `backspace`
+/// and `bksp` as Backspace, and its safety gate judges a line by that
+/// reading: `press shift+delete` asks as a delete past the Recycle Bin.
 const NAMED: &[(&str, u16)] = &[
-    ("delete", 0x08),
     ("backspace", 0x08),
+    ("bksp", 0x08),
     ("tab", 0x09),
     ("return", 0x0D),
     ("enter", 0x0D),
@@ -63,6 +77,8 @@ const NAMED: &[(&str, u16)] = &[
     ("up", 0x26),
     ("right", 0x27),
     ("down", 0x28),
+    ("delete", 0x2E),
+    ("del", 0x2E),
     ("forwarddelete", 0x2E),
     ("help", 0x2F),
     ("cmd", 0x5B),
@@ -90,6 +106,8 @@ const EXTENDED: &[&str] = &[
     "up",
     "right",
     "down",
+    "delete",
+    "del",
     "forwarddelete",
     "cmd",
     "win",
@@ -491,7 +509,9 @@ pub fn require_reachable(
 /// character per call (`pace_typing`, public #939). Each pause between typed
 /// characters goes through `pause`, which sleeps and then checks that typing
 /// may go on (`TypingWatch`); when it says no, everything held is let go and
-/// the error is returned, so a stop lands within one pause.
+/// the error is returned, so a stop lands within one pause. Both let-gos are
+/// Freefall's own: a held Alt or Win goes up after the mask key
+/// ([`mask_lone_taps`]).
 pub fn drive(
     events: &[PlannedEvent],
     screen: VirtualScreen,
@@ -513,7 +533,7 @@ pub fn drive(
             if !gaps[i] {
                 sleep(ms);
             } else if let Err(e) = pause(ms, held) {
-                let release = release_records(held, screen, layout);
+                let release = mask_lone_taps(release_records(held, screen, layout));
                 held.clear();
                 if !release.is_empty() {
                     send(&release);
@@ -547,6 +567,7 @@ pub fn drive(
         if sent < batch.len() {
             let mut release = dangling;
             release.extend(release_records(held, screen, layout));
+            let release = mask_lone_taps(release);
             held.clear();
             if !release.is_empty() {
                 send(&release);
@@ -583,15 +604,53 @@ impl<L: Copy> HeldLayout<L> {
     }
 }
 
-/// Records that let go of everything in `held`.
+/// Records that let go of everything in `held`, as the agent's own `release
+/// all` line asks: key and button ups only, without the mask key of
+/// [`let_go_records`].
 pub fn release_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
     records_each(&held.release_events(), screen, layout)
 }
 
-/// Records a stop lets go with: a held button moves back to where it went
-/// down first (`Held::let_go_events`).
+/// Records Freefall lets go with on its own (a stop, a question, the app's
+/// end): a held button moves back to where it went down first
+/// (`Held::let_go_events`), and a held Alt or Win goes up after the mask key
+/// ([`mask_lone_taps`]).
 pub fn let_go_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
-    records_each(&held.let_go_events(), screen, layout)
+    mask_lone_taps(records_each(&held.let_go_events(), screen, layout))
+}
+
+/// The mask key: virtual key 0xE8, which Windows leaves unassigned (the menu
+/// mask key AutoHotkey uses). It goes out tagged like every record Freefall
+/// sends, so the input hooks take it for Freefall's own.
+pub const VK_MASK: u16 = 0xE8;
+
+/// Left and right Alt, left and right Windows key. Let go of alone, each
+/// acts: Win opens the Start menu, and Alt activates the menu bar of the
+/// window in front and moves the keyboard focus into it.
+const ALT_WIN_VKS: [u16; 4] = [0xA4, 0xA5, 0x5B, 0x5C];
+
+/// Freefall's own let-go: when a left or right Alt or Win key goes up in
+/// `records`, the mask key goes down and up just before the first of them.
+/// To Windows another key then went down while they were down, so letting
+/// go of them taps nothing. Only for what Freefall lets go of on its own
+/// ([`let_go_records`]; `drive` when it stops a line or Windows cuts a batch
+/// short): the agent's own lines, `release alt`, `release win` and `release
+/// all` included, go out as written, since a lone tap there is what the
+/// agent asked for. The heartbeat never waits for the mask key ([`presses`]).
+pub fn mask_lone_taps(mut records: Vec<Record>) -> Vec<Record> {
+    let first = records.iter().position(
+        |r| matches!(*r, Record::Key { vk, flags, .. } if flags & KEYEVENTF_KEYUP != 0 && ALT_WIN_VKS.contains(&vk)),
+    );
+    if let Some(i) = first {
+        let mask = |flags| Record::Key {
+            vk: VK_MASK,
+            scan: 0,
+            flags,
+        };
+        records.insert(i, mask(KEYEVENTF_KEYUP));
+        records.insert(i, mask(0));
+    }
+    records
 }
 
 /// Mouse record flags that press: a button going down, a wheel turning.
@@ -602,12 +661,13 @@ const MOUSE_PRESS_FLAGS: u32 = 0x0002 | 0x0008 | 0x0020 | MOUSEEVENTF_WHEEL | MO
 /// records, which WH_KEYBOARD_LL sees, and the button and wheel records,
 /// which WH_MOUSE_LL sees, as (keys, buttons and wheels). Only what presses
 /// counts: a key or a button going down, a wheel turning. A pointer move may
-/// never come back, and letting go (key and button ups alone, all that a
-/// release sends) is never waited for: a release goes out wherever it
-/// lands, a window running as administrator included, whose input never
-/// reaches the hooks.
+/// never come back, and letting go (key and button ups, and the mask key
+/// Freefall taps before a held Alt or Win goes up, [`mask_lone_taps`]) is
+/// never waited for: a release goes out wherever it lands, a window running
+/// as administrator included, whose input never reaches the hooks.
 pub fn presses(records: &[Record]) -> (usize, usize) {
     records.iter().fold((0, 0), |(keys, mouse), r| match *r {
+        Record::Key { vk: VK_MASK, .. } => (keys, mouse),
         Record::Key { flags, .. } if flags & KEYEVENTF_KEYUP == 0 => (keys + 1, mouse),
         Record::Mouse { flags, .. } if flags & MOUSE_PRESS_FLAGS != 0 => (keys, mouse + 1),
         _ => (keys, mouse),
@@ -1960,5 +2020,301 @@ mod tests {
             );
             assert!(held.is_empty());
         }
+    }
+
+    /// The events of one line, on a 1920x1080 frame.
+    fn planned(line: &str) -> Vec<PlannedEvent> {
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+        let map = Mapping {
+            region: [0.0, 0.0, 1920.0, 1080.0],
+            frame: [1920, 1080],
+        };
+        plan(&parse(line).unwrap(), &map).unwrap()
+    }
+
+    /// The records drive mode sends for one line.
+    fn line_records(line: &str) -> Vec<Record> {
+        records(&planned(line), SCREEN).unwrap()
+    }
+
+    fn key(vk: u16, flags: u32) -> Record {
+        Record::Key { vk, scan: 0, flags }
+    }
+
+    const VK_BACK: u16 = 0x08;
+    const VK_DELETE: u16 = 0x2E;
+
+    #[test]
+    fn delete_and_del_are_the_delete_key_and_backspace_and_bksp_are_backspace() {
+        // The brain on Windows reads a literal `delete` or `del` as the
+        // Delete key (`forwarddelete`, act/keys.py normalize_key), and its
+        // gate judges the line so. An approved `press delete` must not press
+        // Backspace, which goes up a folder in Explorer and erases the
+        // character before the caret.
+        use crate::background::{Msg, WM_KEYDOWN, WM_KEYUP, messages};
+        let (ext, up) = (KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP);
+        for name in ["delete", "del", "forwarddelete", "Delete", "DEL"] {
+            assert_eq!(virtual_key(name), Ok(Vk::Code(VK_DELETE)), "{name}");
+            assert!(is_extended(name), "{name} goes out as an extended key");
+        }
+        for name in ["backspace", "bksp", "BackSpace"] {
+            assert_eq!(virtual_key(name), Ok(Vk::Code(VK_BACK)), "{name}");
+            assert!(!is_extended(name), "{name}");
+        }
+        for line in ["press delete", "press del", "press forwarddelete", "hotkey Delete"] {
+            assert_eq!(
+                line_records(line),
+                [key(VK_DELETE, ext), key(VK_DELETE, ext | up)],
+                "{line}"
+            );
+        }
+        for line in ["press backspace", "press bksp"] {
+            assert_eq!(line_records(line), [key(VK_BACK, 0), key(VK_BACK, up)], "{line}");
+        }
+        // Ctrl+Delete deletes the next word; Shift+Delete deletes a file past
+        // the Recycle Bin, which the gate asks about first.
+        assert_eq!(
+            line_records("press ctrl+delete"),
+            [
+                key(0xA2, 0),
+                key(VK_DELETE, ext),
+                key(VK_DELETE, ext | up),
+                key(0xA2, up)
+            ]
+        );
+        assert_eq!(
+            line_records("press shift+del"),
+            [
+                key(0xA0, 0),
+                key(VK_DELETE, ext),
+                key(VK_DELETE, ext | up),
+                key(0xA0, up)
+            ]
+        );
+        assert_eq!(
+            line_records("press ctrl+backspace"),
+            [key(0xA2, 0), key(VK_BACK, 0), key(VK_BACK, up), key(0xA2, up)]
+        );
+        // Held and let go of the same way.
+        let mut held = Held::default();
+        for e in planned("hold delete") {
+            held.apply(&e);
+        }
+        assert_eq!(held_vks(&held), [VK_DELETE]);
+        assert_eq!(release_records(&held, SCREEN, &no_layout), [key(VK_DELETE, ext | up)]);
+        // Background mode posts the same key, with the extended bit.
+        assert_eq!(
+            messages(&planned("press del")).unwrap(),
+            [
+                Msg::Key {
+                    msg: WM_KEYDOWN,
+                    vk: VK_DELETE
+                },
+                Msg::Key {
+                    msg: WM_KEYUP,
+                    vk: VK_DELETE
+                },
+            ]
+        );
+        assert!(EXTENDED_VKS.contains(&VK_DELETE) && !EXTENDED_VKS.contains(&VK_BACK));
+    }
+
+    #[test]
+    fn a_named_key_is_extended_by_its_name_as_by_its_code() {
+        // Drive mode sets the extended flag from a key's name (`is_extended`),
+        // background mode from its code (`EXTENDED_VKS`): every name agrees.
+        for (name, vk) in NAMED {
+            assert_eq!(is_extended(name), EXTENDED_VKS.contains(vk), "{name} {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn freefall_lets_go_of_a_held_alt_or_win_after_the_mask_key() {
+        // Let go of alone, Win opens the Start menu, and Alt activates the
+        // menu bar of the window in front, where the step the user then
+        // allows would type. When Freefall lets go on its own (a question, a
+        // stop), the mask key goes down and up just before them.
+        let (ext, up) = (KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP);
+        let holding = |keys: &[&str]| {
+            let mut held = Held::default();
+            for k in keys {
+                held.apply(&PlannedEvent::KeyDown { key: (*k).into() });
+            }
+            held
+        };
+        let let_go = |keys: &[&str]| let_go_records(&holding(keys), SCREEN, &no_layout);
+        let (mask_down, mask_up) = (key(VK_MASK, 0), key(VK_MASK, up));
+        for (name, alt_or_win) in [
+            ("alt", key(0xA4, up)),
+            ("option", key(0xA4, up)),
+            ("rightoption", key(0xA5, ext | up)),
+            ("win", key(0x5B, ext | up)),
+            ("cmd", key(0x5B, ext | up)),
+            ("rightcmd", key(0x5C, ext | up)),
+        ] {
+            assert_eq!(
+                let_go(&[name]),
+                [mask_down.clone(), mask_up.clone(), alt_or_win],
+                "{name}"
+            );
+        }
+        // Shift and Ctrl tap nothing: no mask key.
+        assert_eq!(let_go(&["shift"]), [key(0xA0, up)]);
+        assert_eq!(let_go(&["control"]), [key(0xA2, up)]);
+        assert_eq!(let_go(&["shift", "rightcontrol"]), [key(0xA3, ext | up), key(0xA0, up)]);
+        // With Ctrl, the mask key goes just before Alt goes up, in either order.
+        assert_eq!(
+            let_go(&["control", "alt"]),
+            [mask_down.clone(), mask_up.clone(), key(0xA4, up), key(0xA2, up)]
+        );
+        assert_eq!(
+            let_go(&["alt", "control"]),
+            [key(0xA2, up), mask_down.clone(), mask_up.clone(), key(0xA4, up)]
+        );
+        // Win and Alt: one mask key, before the first of them.
+        assert_eq!(
+            let_go(&["win", "alt"]),
+            [mask_down.clone(), mask_up.clone(), key(0xA4, up), key(0x5B, ext | up)]
+        );
+        // A held mouse button with Alt: the button goes back and up as
+        // before, then the mask key and Alt.
+        let mut held = Held::default();
+        let mut button_only = Held::default();
+        for e in [
+            PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+            PlannedEvent::KeyDown { key: "alt".into() },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 300.0, y: 10.0 },
+        ] {
+            held.apply(&e);
+            if !matches!(e, PlannedEvent::KeyDown { .. }) {
+                button_only.apply(&e);
+            }
+        }
+        let button = let_go_records(&button_only, SCREEN, &no_layout);
+        assert_eq!(button.len(), 2, "the move back, then the button up: {button:?}");
+        assert_eq!(
+            button[1],
+            Record::Mouse {
+                dx: 0,
+                dy: 0,
+                data: 0,
+                flags: 0x0004
+            }
+        );
+        let mut expected = button;
+        expected.extend([mask_down.clone(), mask_up.clone(), key(0xA4, up)]);
+        assert_eq!(let_go_records(&held, SCREEN, &no_layout), expected);
+        // The heartbeat waits for none of it; a typed 'è' (U+00E8) still
+        // counts, since the mask key is told by its virtual key.
+        assert_eq!(presses(&let_go(&["win", "alt"])), (0, 0));
+        assert_eq!(presses(&expected), (0, 0));
+        assert_eq!(presses(&line_records("type \"è\"")), (1, 0));
+        // The agent's own lines go out as written: `release alt`, `release
+        // win`, `press alt` and `release all` (release_records) tap them
+        // alone when that is what the agent wrote.
+        assert_eq!(line_records("release alt"), [key(0xA4, up)]);
+        assert_eq!(line_records("release win"), [key(0x5B, ext | up)]);
+        assert_eq!(line_records("press alt"), [key(0xA4, 0), key(0xA4, up)]);
+        assert_eq!(release_records(&holding(&["alt"]), SCREEN, &no_layout), [key(0xA4, up)]);
+        assert_eq!(
+            release_records(&holding(&["win"]), SCREEN, &no_layout),
+            [key(0x5B, ext | up)]
+        );
+    }
+
+    #[test]
+    fn a_line_freefall_stops_or_windows_cuts_short_lets_go_of_alt_after_the_mask_key() {
+        // The agent holds Alt from an earlier line. A stop mid-line, or a
+        // batch Windows cuts short, lets go on Freefall's own: the mask key
+        // first, and the heartbeat waits for none of it.
+        let up = KEYEVENTF_KEYUP;
+        let mut held = Held::default();
+        held.apply(&PlannedEvent::KeyDown { key: "alt".into() });
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let r = drive(
+            &[PlannedEvent::Unicode { text: "ab".into() }],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Err("interrupted: user input while typing".into()),
+        );
+        assert_eq!(r.unwrap_err(), "interrupted: user input while typing");
+        assert_eq!(sent.len(), 2, "a, then the release: {sent:?}");
+        assert_eq!(sent[1], [key(VK_MASK, 0), key(VK_MASK, up), key(0xA4, up)]);
+        assert_eq!(presses(&sent[1]), (0, 0));
+        assert!(held.is_empty());
+        // Windows takes Ctrl down and 'a' down, then blocks: 'a' and Ctrl go
+        // up, then the mask key and Alt.
+        held.apply(&PlannedEvent::KeyDown { key: "alt".into() });
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let mut first = true;
+        let r = drive(
+            &[
+                PlannedEvent::KeyDown { key: "control".into() },
+                PlannedEvent::Unicode { text: "a".into() },
+            ],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                if std::mem::take(&mut first) { 2 } else { b.len() }
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        );
+        assert!(r.unwrap_err().contains("released"));
+        let typed_up = Record::Key {
+            vk: 0,
+            scan: 'a' as u16,
+            flags: KEYEVENTF_UNICODE | up,
+        };
+        assert_eq!(
+            sent[1],
+            [
+                typed_up,
+                key(0xA2, up),
+                key(VK_MASK, 0),
+                key(VK_MASK, up),
+                key(0xA4, up)
+            ]
+        );
+        assert_eq!(presses(&sent[1]), (0, 0));
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_input_hooks_take_the_mask_key_for_freefalls_own() {
+        // The mask key goes out tagged like every record (win/input.rs puts
+        // EXTRA_INFO in each dwExtraInfo). With Alt down the keyboard hook
+        // sees it as WM_SYSKEYDOWN, else WM_KEYDOWN: no takeover, no Esc, no
+        // user input that stops a typed line. Seen, it only tells that the
+        // keyboard hook works (`agent_press`).
+        use crate::hooks::{
+            WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, agent_press, counts_as_user_input, keyboard,
+        };
+        use freefall_client_core::safety::{Decision, InputArbiter};
+        let mut arbiter = InputArbiter::new();
+        for wparam in [WM_SYSKEYDOWN, WM_SYSKEYUP, WM_KEYDOWN, WM_KEYUP] {
+            let ours = keyboard(wparam, u32::from(VK_MASK), EXTRA_INFO, 1.0).unwrap();
+            assert!(!counts_as_user_input(&ours), "{wparam:#x}");
+            assert_eq!(arbiter.observe(ours, true), Decision::Ignore, "{wparam:#x}");
+            assert!(agent_press(&ours), "{wparam:#x}");
+        }
+        assert!(!arbiter.kill.stopped());
+        // The tag decides: the same key from another program is the user's.
+        let theirs = keyboard(WM_SYSKEYDOWN, u32::from(VK_MASK), 0, 2.0).unwrap();
+        assert!(counts_as_user_input(&theirs));
+        assert_eq!(arbiter.observe(theirs, true), Decision::Interrupt);
+        // No modifier: the guard never takes it for one the user holds.
+        assert!(!MODIFIER_VKS.contains(&VK_MASK));
+        assert!(modifier_guard(&|vk| vk == VK_MASK, &[]).is_ok());
     }
 }
