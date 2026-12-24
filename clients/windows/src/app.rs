@@ -24,9 +24,12 @@
 //!   hooks are lost, Esc twice can no longer be seen: Drive stays stopped and
 //!   Resume does nothing (`win::monitor::hooks_lost`).
 //! - While a question waits for the user nothing is posted
-//!   (`win::input::INPUT_BLOCKED`, the windows' `PROMPT_OPEN`). Keys the
-//!   agent holds stay down, so the step the user approves runs with them; a
-//!   held mouse button (a drag) is let go first, and that step is denied.
+//!   (`win::input::INPUT_BLOCKED`, the windows' `PROMPT_OPEN`), and the
+//!   agent holds nothing: the session lets go of its keys before the
+//!   question shows, so the user's own clicks and keys meanwhile carry none
+//!   of them, and presses them again just before the step the user
+//!   approves. A held mouse button (a drag) is let go, and that step is
+//!   denied at once; the status line says why.
 //!
 //! Its steps and the session's events go to `%USERPROFILE%\.freefall\app.log`:
 //! never a frame, a typed text, a say line or what a confirmation asks (only
@@ -47,6 +50,7 @@ use freefall_client_core::consent;
 use freefall_client_core::owner::{self, Listener};
 use freefall_client_core::protocol::DEFAULT_BRAIN_URL;
 use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::session::{CONFIRM_WAIT_MAX_S, reasons};
 use freefall_client_core::transport;
 
 use crate::brain;
@@ -272,9 +276,11 @@ pub const MCP_ARGS: [&str; 5] = ["-I", "-B", "-m", "freefall.cli", "mcp"];
 /// The brain port the MCP server looks at unless `FREEFALL_PORT` names
 /// another (`src/freefall/mcp/__init__.py`, `~/.freefall/control-8765.json`).
 pub const MCP_DEFAULT_PORT: u16 = 8765;
-/// Seconds an MCP tool call may take: a confirmation can keep
-/// `freefall_act` waiting 60 s, plus 30 s per command.
-pub const MCP_TOOL_TIMEOUT_S: u32 = 120;
+/// Seconds an MCP tool call may take. One `freefall_act` call runs a batch
+/// of lines: each line that asks waits up to 60 s for the user, and each
+/// command up to 30 s for the app, so a batch with a few questions takes
+/// minutes.
+pub const MCP_TOOL_TIMEOUT_S: u32 = 600;
 
 /// A ready-to-paste MCP server entry for `client`: the MCP server run by
 /// the bundled brain's `python`, told the app's brain `port` when it is not
@@ -344,8 +350,9 @@ fn codex_entry(command: &str, port: Option<&str>) -> String {
     let mut lines = vec![
         "# Freefall's MCP server for Codex: add this to ~/.codex/config.toml".to_string(),
         "# (%USERPROFILE%\\.codex\\config.toml). Keep freefall-app running: the tools".into(),
-        "# drive this PC through it. A confirmation can keep freefall_act waiting".into(),
-        "# 60 s, plus 30 s per command, so a tool call may take 120 s.".into(),
+        "# drive this PC through it. One freefall_act call can wait up to 60 s for".into(),
+        "# each line that asks you, plus up to 30 s per command, so a call may take".into(),
+        format!("# minutes: tool_timeout_sec is {MCP_TOOL_TIMEOUT_S}."),
         "[mcp_servers.freefall]".into(),
         format!("command = {}", quoted(command)),
         format!("args = [{}]", mcp_args()),
@@ -628,6 +635,42 @@ pub fn recipients_line(recipients: &[String]) -> String {
     }
 }
 
+/// The status line when the session denied a step without showing its
+/// question: the agent held a mouse button (a drag).
+pub const DRAG_DENIED: &str = "A step was denied: the agent held a mouse button down when it asked you, so \
+     Freefall let go of the button first.";
+/// The same when the keys the agent held could not be let go first.
+pub const KEYS_DENIED: &str = "A step was denied: Freefall could not let go of the keys the agent held before \
+     asking you.";
+/// The status line when the user's Allow reached the session after the
+/// question's time was up.
+pub const LATE_ANSWER: &str = "Your Allow came after the time was up, so that step was denied.";
+
+/// What the status line says when the session closes a question as
+/// `reason` and the user would not know why otherwise: it never showed (a
+/// drag, keys that could not be let go), or their Allow came too late.
+pub fn closed_notice(reason: &str) -> Option<&'static str> {
+    match reason {
+        reasons::MID_DRAG => Some(DRAG_DENIED),
+        reasons::NOT_LET_GO => Some(KEYS_DENIED),
+        reasons::TOO_LATE => Some(LATE_ANSWER),
+        _ => None,
+    }
+}
+
+/// How much sooner than the session a question's window gives up (s). The
+/// window opens up to a turn of the session after the session started
+/// counting (a frame may be captured first), and the user's answer takes up
+/// to another turn to come back. So a click the window still takes reaches
+/// the session in time.
+pub const UI_MARGIN_S: f64 = 1.0;
+
+/// The countdown a question's window runs: the session's, a minute at
+/// most, less [`UI_MARGIN_S`]. None left is a no at once.
+pub fn shown_countdown(countdown_s: f64) -> f64 {
+    (countdown_s.min(CONFIRM_WAIT_MAX_S) - UI_MARGIN_S).max(0.0)
+}
+
 /// Why Drive stopped once the input hooks are lost: Esc twice can no
 /// longer be seen, so it is not "Esc pressed twice".
 pub const HOOKS_LOST: &str = "Freefall can no longer see Esc twice";
@@ -702,9 +745,8 @@ mod drive {
     use freefall_client_core::privacy::TargetBinding;
     use freefall_client_core::protocol::{Mode, SessionCreated};
     use freefall_client_core::runner::ANOTHER_FREEFALL_EXIT;
-    use freefall_client_core::session::CONFIRM_WAIT_MAX_S;
     use freefall_client_core::transport::{WRITE_TIMEOUT, WsTransport};
-    use freefall_client_core::{AppEvent, Client, ClientConfig, PendingConfirm};
+    use freefall_client_core::{AppEvent, Client, ClientConfig};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM};
     use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId, ReleaseMutex};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -714,8 +756,8 @@ mod drive {
     use windows::core::{PCWSTR, w};
 
     use super::{
-        AppArgs, AppLog, LossNotice, RECIPIENTS_CANCEL, RECIPIENTS_SHARE, RECIPIENTS_TITLE, event_line, log_path,
-        passed_on, recipients_body, recipients_line, redacted, shown_event,
+        AppArgs, AppLog, LossNotice, RECIPIENTS_CANCEL, RECIPIENTS_SHARE, RECIPIENTS_TITLE, closed_notice, event_line,
+        log_path, passed_on, recipients_body, recipients_line, redacted, shown_countdown, shown_event,
     };
     use crate::CLIENT_NAME;
     use crate::brain::{self, OwnedBrain};
@@ -740,8 +782,6 @@ mod drive {
     const READY: &str = "Ready: the agent using Freefall's MCP tools can see your main screen and use the mouse \
          and keyboard.";
     const TOOK_OVER: &str = "You took over";
-    const DRAG_DENIED: &str = "A step was denied: the agent held a mouse button down when it asked you, so \
-         Freefall let go of the button first.";
     const INTERNAL_ERROR: &str = "Freefall's session stopped on an internal error. When and where are in app.log, \
          in the .freefall folder of your user folder.";
     /// One app per user session (BR-2): a second start finds this name taken.
@@ -908,7 +948,6 @@ mod drive {
         let session_thread = Arc::new(AtomicU32::new(0));
         let links = Links {
             commands: app_rx,
-            to_self: app_tx.clone(),
             updates: updates_tx,
             holds: holds.clone(),
             ending: ending.clone(),
@@ -967,9 +1006,6 @@ mod drive {
     struct Links {
         /// The user's commands, from the commands thread.
         commands: Receiver<AppCommand>,
-        /// The session's own way into `commands`: an answer the app gives
-        /// itself (a question asked during a drag is a no).
-        to_self: Sender<AppCommand>,
         /// What the windows show; the thread's end closes them.
         updates: Sender<UiUpdate>,
         holds: Arc<Holds>,
@@ -1094,21 +1130,18 @@ mod drive {
             match &e {
                 AppEvent::Stopped { .. } => stopped.set(true),
                 AppEvent::Resumed => stopped.set(false),
-                AppEvent::Confirm(p) => {
-                    // Up before its window can show: nothing is posted while
-                    // the user reads it.
-                    holds.hold(&p.confirm_id);
-                    if on_question(p, || input.let_go_buttons_now(), log) == Question::Deny {
-                        // The hold goes with the ConfirmClosed this brings.
-                        let _ = links.to_self.send(AppCommand::Confirm {
-                            confirm_id: p.confirm_id.clone(),
-                            approved: false,
-                        });
-                        show(UiUpdate::Status(DRAG_DENIED.into()));
-                        return;
+                // Up before its window can show: nothing is posted while the
+                // user reads it. The session already let go of what the agent
+                // held.
+                AppEvent::Confirm(p) => holds.hold(&p.confirm_id),
+                AppEvent::ConfirmClosed { confirm_id, reason, .. } => {
+                    holds.release(confirm_id);
+                    // A question that never showed, or an Allow too late: the
+                    // user hears why the step was denied.
+                    if let Some(notice) = closed_notice(reason) {
+                        show(UiUpdate::Status(notice.into()));
                     }
                 }
-                AppEvent::ConfirmClosed { confirm_id, .. } => holds.release(confirm_id),
                 _ => {}
             }
             show(ui_update(e));
@@ -1130,7 +1163,7 @@ mod drive {
         // COM on this thread, for capture and UI Automation.
         win::init()?;
         let mut backends = win::backends(None, false)?;
-        // Shared, so the app can let go before a question shows.
+        // Shared, so the app can still let go once the client is gone (a panic).
         backends.input = Box::new(input.clone());
         let mut cfg = ClientConfig::new(CLIENT_NAME);
         cfg.mode = Mode::Drive;
@@ -1139,48 +1172,6 @@ mod drive {
         cfg.confirm_ui = true;
         cfg.owner_token = Some(setup.token.clone());
         connect_app(&setup.url, cfg, backends, CONNECT_WAIT)
-    }
-
-    /// What a question does before it shows (CC-4), from what letting go
-    /// of the agent's mouse buttons gave.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Question {
-        /// Nothing was let go: the window shows. Keys the agent holds stay
-        /// down, so the step the user approves runs with the keys its
-        /// summary names.
-        Ask,
-        /// A held button (a drag) was let go, or letting go failed: the
-        /// user's click must not become a drop, and the step can no longer
-        /// run as its summary says, so the app answers no itself.
-        Deny,
-    }
-
-    /// Lets go of the agent's held mouse buttons, and only those, before
-    /// question `p` shows: `let_go_buttons` does it and names them.
-    fn on_question(
-        p: &PendingConfirm,
-        let_go_buttons: impl FnOnce() -> Result<Vec<String>, String>,
-        log: &AppLog,
-    ) -> Question {
-        match let_go_buttons() {
-            Ok(released) if released.is_empty() => Question::Ask,
-            Ok(released) => {
-                log.line(&format!(
-                    "released before confirmation {}: {}, so it is denied",
-                    p.confirm_id,
-                    released.join(", ")
-                ));
-                Question::Deny
-            }
-            Err(e) => {
-                log.line(&format!(
-                    "release before confirmation {} failed: {}, so it is denied",
-                    p.confirm_id,
-                    redacted(&e)
-                ));
-                Question::Deny
-            }
-        }
     }
 
     /// The recipients question's window: the brain's hosted services one per
@@ -1214,8 +1205,9 @@ mod drive {
         }
     }
 
-    /// What the windows show for a session event. A question waits a minute
-    /// at most there, as in the session.
+    /// What the windows show for a session event. A question's window gives
+    /// up a little before the session ([`shown_countdown`]), so a click it
+    /// takes is never too late.
     fn ui_update(e: AppEvent) -> UiUpdate {
         match e {
             AppEvent::Label(label) => UiUpdate::Label(label),
@@ -1223,7 +1215,7 @@ mod drive {
             AppEvent::Confirm(p) => UiUpdate::Confirm {
                 confirm_id: p.confirm_id,
                 summary: p.summary,
-                countdown_s: p.countdown_s.min(CONFIRM_WAIT_MAX_S),
+                countdown_s: shown_countdown(p.countdown_s),
             },
             AppEvent::ConfirmClosed { confirm_id, .. } => UiUpdate::ConfirmClosed { confirm_id },
             AppEvent::Stopped { reason } => UiUpdate::Stopped(reason),
@@ -1345,10 +1337,10 @@ mod drive {
     }
 
     /// The Drive input, shared on the session thread: the session posts
-    /// through it, and the app lets go through it before a question shows
-    /// (the client is out of reach inside `serve`). Both run on that one
-    /// thread, the app between the session's turns, so it is never borrowed
-    /// twice; if it were, the second call would fail rather than panic.
+    /// through it, and the app lets go through it once the session ended,
+    /// even after a panic. Both run on that one thread, so it is never
+    /// borrowed twice; if it were, the second call would fail rather than
+    /// panic.
     #[derive(Clone, Default)]
     struct SharedInput(Rc<RefCell<WinInput>>);
 
@@ -1357,14 +1349,6 @@ mod drive {
     impl SharedInput {
         fn let_go_now(&self) -> Result<Vec<String>, String> {
             self.0.try_borrow_mut().map_err(|_| INPUT_BUSY.to_string())?.let_go()
-        }
-
-        /// Before a question: the held mouse buttons only (`WinInput::let_go_buttons`).
-        fn let_go_buttons_now(&self) -> Result<Vec<String>, String> {
-            self.0
-                .try_borrow_mut()
-                .map_err(|_| INPUT_BUSY.to_string())?
-                .let_go_buttons()
         }
     }
 
@@ -1488,21 +1472,42 @@ mod drive {
                 UiUpdate::Confirm {
                     confirm_id: "c1".into(),
                     summary: "press return".into(),
-                    countdown_s: 5.0
+                    countdown_s: 4.0
                 }
             );
         }
 
         #[test]
         fn a_question_waits_a_minute_at_most_in_the_windows() {
+            use freefall_client_core::session::CONFIRM_WAIT_MAX_S;
             for countdown_s in [61.0, 120.0, f64::INFINITY, f64::NAN] {
                 let UiUpdate::Confirm { countdown_s: shown, .. } = ui_update(confirm(countdown_s)) else {
                     panic!("a confirmation stays a confirmation");
                 };
                 assert!(
-                    (shown - CONFIRM_WAIT_MAX_S).abs() < 1e-9,
+                    (shown - (CONFIRM_WAIT_MAX_S - super::super::UI_MARGIN_S)).abs() < 1e-9,
                     "{countdown_s} s shown as {shown} s"
                 );
+            }
+        }
+
+        #[test]
+        fn the_status_line_shows_every_text_the_app_gives_it_whole() {
+            // rr-win32-status-capture-warning-clipped: measured with the
+            // window's own font at 100% to 200%, each fits the status line,
+            // and the capture note has a line of its own.
+            use super::super::{DRAG_DENIED, HOOKS_LOST_FATAL, KEYS_DENIED, LATE_ANSWER};
+            for text in [
+                CONNECTING,
+                READY,
+                TOOK_OVER,
+                DRAG_DENIED,
+                KEYS_DENIED,
+                LATE_ANSWER,
+                INTERNAL_ERROR,
+                HOOKS_LOST_FATAL,
+            ] {
+                assert!(ui::status_fits(text), "{text}");
             }
         }
 
@@ -1577,7 +1582,6 @@ mod drive {
             assert_eq!(posting.name(), "win32");
             assert!(posting.held().is_empty());
             assert_eq!(input.let_go_now(), Ok(Vec::new()));
-            assert_eq!(input.let_go_buttons_now(), Ok(Vec::new()));
             assert_eq!(posting.let_go(), Ok(Vec::new()));
             assert_eq!(posting.release_all(), Ok(Vec::new()));
         }
@@ -1597,26 +1601,6 @@ mod drive {
             drop(to_commands);
             assert!(join_within(thread, Duration::from_secs(5)));
             assert!(from_commands.try_recv().is_err(), "nothing else reached the session");
-        }
-
-        #[test]
-        fn a_question_asked_during_a_drag_is_denied_and_held_keys_stay_down() {
-            // CC-4: the app lets go of held mouse buttons only. Keys alone
-            // (`hold shift`) let go of nothing, so the question shows and the
-            // approved step keeps them; a let-go button, or a failed let-go,
-            // makes the app answer no itself.
-            let p = PendingConfirm {
-                confirm_id: "c9".into(),
-                cmd_id: Some("k9".into()),
-                summary: "press delete (held: shift)".into(),
-                countdown_s: 60.0,
-            };
-            let log = AppLog::default();
-            assert_eq!(on_question(&p, || Ok(Vec::new()), &log), Question::Ask);
-            let drag = || Ok(vec!["mouse_left".to_string()]);
-            assert_eq!(on_question(&p, drag, &log), Question::Deny);
-            let blocked = || Err("input: Windows blocked releasing mouse_left".to_string());
-            assert_eq!(on_question(&p, blocked, &log), Question::Deny);
         }
 
         #[test]
@@ -1758,13 +1742,64 @@ mod tests {
                 "[mcp_servers.freefall]",
                 "command = \"C:\\\\Program Files\\\\Free fall\\\\brain\\\\python\\\\python.exe\"",
                 "args = [\"-I\", \"-B\", \"-m\", \"freefall.cli\", \"mcp\"]",
-                "tool_timeout_sec = 120",
+                "tool_timeout_sec = 600",
             ]
         );
         assert!(toml.starts_with("# Freefall's MCP server for Codex: add this to ~/.codex/config.toml\n"));
-        assert!(toml.contains("60 s, plus 30 s per command"), "{toml}");
+        // rr-win32-codex-tool-timeout-per-call: 60 s for each line that asks,
+        // not per call, so a batch with a few questions takes minutes.
+        assert!(toml.contains("up to 60 s for\n# each line that asks you"), "{toml}");
+        assert!(toml.contains("plus up to 30 s per command"), "{toml}");
+        assert!(toml.contains("tool_timeout_sec is 600."), "{toml}");
+        let questions = 5;
+        let commands = 8;
+        assert!(
+            u32::try_from(60 * questions + 30 * commands).unwrap() <= MCP_TOOL_TIMEOUT_S,
+            "five questions read for a minute each, in an eight-line batch"
+        );
         let moved = mcp_config(McpClient::Codex, Path::new(PYTHON), 9100);
         assert!(moved.contains("\nenv = { FREEFALL_PORT = \"9100\" }\n"), "{moved}");
+    }
+
+    #[test]
+    fn a_question_closed_unseen_or_answered_late_says_why_on_the_status_line() {
+        // rr-win32-mid-drag-denial-silent and CC-9: the session closes these
+        // without the user's answer; the status line says why nothing ran.
+        assert_eq!(closed_notice(reasons::MID_DRAG), Some(DRAG_DENIED));
+        assert_eq!(closed_notice(reasons::NOT_LET_GO), Some(KEYS_DENIED));
+        assert_eq!(closed_notice(reasons::TOO_LATE), Some(LATE_ANSWER));
+        for quiet in [
+            reasons::APPROVED,
+            reasons::DECLINED,
+            reasons::TIMED_OUT,
+            reasons::TOOK_OVER,
+            reasons::ESC_TWICE,
+            reasons::CLOSED,
+        ] {
+            assert_eq!(closed_notice(quiet), None, "{quiet}");
+        }
+        let line = event_line(&AppEvent::ConfirmClosed {
+            confirm_id: "c3".into(),
+            approved: false,
+            reason: reasons::MID_DRAG.into(),
+        });
+        assert_eq!(
+            line,
+            "event: confirmation c3 closed, denied (the agent held a mouse button when it asked)"
+        );
+    }
+
+    #[test]
+    fn a_questions_window_gives_up_before_the_session_does() {
+        // CC-9: the window opens up to a session turn late and the answer
+        // takes up to another to come back; the window's own deadline comes
+        // early enough for both.
+        assert_eq!(shown_countdown(59.0), 58.0);
+        assert_eq!(shown_countdown(10.0), 9.0);
+        assert_eq!(shown_countdown(0.5), 0.0, "no time to answer: a no at once");
+        assert_eq!(shown_countdown(-3.0), 0.0);
+        assert_eq!(shown_countdown(3600.0), CONFIRM_WAIT_MAX_S - UI_MARGIN_S);
+        const { assert!(UI_MARGIN_S >= 0.5) };
     }
 
     #[test]

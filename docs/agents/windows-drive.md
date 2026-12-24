@@ -18,11 +18,13 @@ see them over screen sharing or remote desktop.
 
 A small Freefall window at the top centre of the screen asks you, with a
 beep, to **Allow** or **Deny** individual steps. Click to answer. Without an
-answer within its countdown (59 seconds at most) the step is denied.
-Press Esc twice or click **Stop** to stop input and frames, release held
-keys and buttons and deny pending confirmations. Only you can click
-**Resume**. If an administrator window has focus, click a normal window
-first so Freefall can hear Esc. Quit closes the session and its brain.
+answer within its countdown (58 seconds at most) the step is denied. Keys
+the agent holds go up while the window waits and go down again just before
+a step you allow. Press Esc twice or click **Stop** to stop input and
+frames, release held keys and buttons and deny pending confirmations. Only
+you can click **Resume**. If an administrator window has focus, click a
+normal window first so Freefall can hear Esc. Quit closes the session and
+its brain.
 
 ## Connect your agent
 
@@ -75,11 +77,12 @@ literal.
 [mcp_servers.freefall]
 command = '%LOCALAPPDATA%\Programs\Freefall\brain\python\python.exe'
 args = ["-I", "-B", "-m", "freefall.cli", "mcp"]
-tool_timeout_sec = 120
+tool_timeout_sec = 600
 ```
 
-Allow 120 seconds for tool calls. A `freefall_act` call can wait up to
-60 seconds for confirmation plus 30 seconds per command. Keep batches short.
+Allow 600 seconds for tool calls. A `freefall_act` call can wait up to
+60 seconds for each line that asks for confirmation, plus up to 30 seconds
+per command. Keep batches short.
 
 ### Other stdio clients
 
@@ -167,10 +170,15 @@ is using. Call `freefall_stop` to cancel the task and pending commands.
   window back.
 - `Freefall can no longer see Esc twice` means Windows dropped Freefall's
   input hooks. Drive stays stopped and Resume does nothing: quit Freefall
-  and start it again.
+  and start it again. Windows can drop them without notice when the PC is
+  very busy; Freefall notices within about two seconds of the agent's next
+  key, click or scroll. Until then Esc twice may not work, but **Stop** and
+  **Quit** in the status window do.
 - `(denied: ... (not confirmed))` means the step was not approved. If no
-  one clicked **Allow** within the countdown (59 seconds at most), the
-  request expired.
+  one clicked **Allow** within the countdown (58 seconds at most), the
+  request expired. The status window says when an **Allow** came too late,
+  or when a step was denied without asking because the agent held a mouse
+  button.
 
 Check the latest entries in `~/.freefall/app.log` (UTC) from PowerShell.
 

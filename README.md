@@ -358,6 +358,8 @@ Codex (`~/.codex/config.toml`):
 [mcp_servers.freefall]
 command = "freefall"
 args = ["mcp"]
+# One freefall_act call can wait up to 60 s for each step that asks you.
+tool_timeout_sec = 600
 ```
 
 Cursor (`.cursor/mcp.json`):

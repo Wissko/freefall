@@ -101,6 +101,8 @@ impl Accessibility for FakeAccessibility {
 /// Records what would be posted and what the agent would hold. `fail_after`
 /// makes the next post stop after that many events, like a SendInput call
 /// that Windows cuts short; the fake then releases, as a real backend must.
+/// `fail_release` makes the next release fail the way a blocked one does:
+/// what was held is forgotten, nothing goes out, and the error says so.
 #[derive(Default)]
 pub struct FakeInput {
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
@@ -108,6 +110,7 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub fail_release: Rc<RefCell<bool>>,
 }
 
 impl Input for FakeInput {
@@ -155,6 +158,10 @@ impl Input for FakeInput {
 impl FakeInput {
     fn release_with(&mut self, ups: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
         let names = self.held.borrow().names();
+        if std::mem::take(&mut *self.fail_release.borrow_mut()) && !names.is_empty() {
+            self.held.borrow_mut().clear();
+            return Err(format!("input: Windows blocked releasing {} (fake)", names.join(", ")));
+        }
         let mode = self.posted.borrow().last().map(|(m, _)| *m).unwrap_or(Mode::Drive);
         self.posted.borrow_mut().extend(ups.into_iter().map(|e| (mode, e)));
         self.held.borrow_mut().clear();
@@ -184,6 +191,7 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub fail_release: Rc<RefCell<bool>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -212,6 +220,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        fail_release: input.fail_release.clone(),
         alive: probe.alive.clone(),
     };
     (

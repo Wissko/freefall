@@ -8,11 +8,19 @@
 //! stops on it as on Esc twice, but for good and with its own reason: it
 //! refuses Resume (`Client::resume_input`), and so does the persistent app.
 //! Typing stops at once ([`user_input_count`]).
+//!
+//! The hooks are lost when their thread's loop ends unasked, and also when
+//! Windows removes them without notice, which it does to a hook that once
+//! answers later than LowLevelHooksTimeout (a busy PC): the agent's own
+//! keys, buttons and wheels then stop coming back through them
+//! ([`hooks::Heartbeat`], fed by [`note_posted`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::hooks::Heartbeat;
 
 use freefall_client_core::safety::UserEvent;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
@@ -32,6 +40,15 @@ static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 /// loop. It stays set until a new monitor has its hooks in place.
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
+/// Set while a monitor's hooks are in place: only then must the agent's
+/// presses come back through them.
+static ARMED: AtomicBool = AtomicBool::new(false);
+/// When the hooks last saw one of the agent's presses ([`now`], as f64
+/// bits; [`NEVER`] before the first).
+static AGENT_SEEN: AtomicU64 = AtomicU64::new(NEVER);
+const NEVER: u64 = u64::MAX;
+/// The agent's batches still waiting to come back through the hooks.
+static HEARTBEAT: Mutex<Heartbeat> = Mutex::new(Heartbeat::new());
 
 fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -54,9 +71,44 @@ pub fn user_input_count() -> u64 {
 
 /// The input hooks are gone: Esc twice can no longer be seen. Latched until
 /// a new monitor installs them again, which the app never does: it keeps
-/// Drive stopped and asks the user to start Freefall again.
+/// Drive stopped and asks the user to start Freefall again. Also latched
+/// here once the agent's own presses stopped coming back through them
+/// ([`hooks::Heartbeat`]): Windows removed them without notice.
 pub fn hooks_lost() -> bool {
-    LOST.load(Ordering::SeqCst)
+    if LOST.load(Ordering::SeqCst) {
+        return true;
+    }
+    if ARMED.load(Ordering::SeqCst) && heartbeat_lost() {
+        LOST.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+fn heartbeat_lost() -> bool {
+    let seen = match AGENT_SEEN.load(Ordering::SeqCst) {
+        NEVER => None,
+        bits => Some(f64::from_bits(bits)),
+    };
+    let now = now();
+    HEARTBEAT.lock().is_ok_and(|mut beat| beat.lost(seen, now))
+}
+
+/// The agent's input is about to go out with `presses` keys, buttons and
+/// wheels (`keys::presses`): while a monitor runs, the hooks must see them
+/// come back. Call it with the time taken before the batch was sent.
+pub fn note_posted(presses: usize, sent_at: f64) {
+    if presses > 0
+        && ARMED.load(Ordering::SeqCst)
+        && let Ok(mut beat) = HEARTBEAT.lock()
+    {
+        beat.posted(sent_at);
+    }
+}
+
+/// The monitor's clock, for [`note_posted`].
+pub fn clock() -> f64 {
+    now()
 }
 
 /// Whether the hook thread's loop ending this way loses the hooks: an
@@ -84,6 +136,11 @@ fn forward(e: Option<UserEvent>) {
         && hooks::counts_as_user_input(e)
     {
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
+    }
+    if let Some(e) = &e
+        && hooks::agent_press(e)
+    {
+        AGENT_SEEN.store(e.t.to_bits(), Ordering::SeqCst);
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())
         && let Ok(guard) = sink.lock()
@@ -152,7 +209,13 @@ impl Monitor {
                             return;
                         }
                     };
-                    // The hooks are in place again: Esc twice can be seen.
+                    // The hooks are in place again: Esc twice can be seen,
+                    // and the agent's presses must come back through them.
+                    if let Ok(mut beat) = HEARTBEAT.lock() {
+                        beat.clear();
+                    }
+                    AGENT_SEEN.store(NEVER, Ordering::SeqCst);
+                    ARMED.store(true, Ordering::SeqCst);
                     LOST.store(false, Ordering::SeqCst);
                     let _ = ready_tx.send(Ok(GetCurrentThreadId()));
                     let mut msg = MSG::default();
@@ -198,6 +261,7 @@ impl Drop for Monitor {
         }
         // This WM_QUIT is ours: the hook thread ends without a loss.
         self.quit_asked.store(true, Ordering::SeqCst);
+        ARMED.store(false, Ordering::SeqCst);
         // SAFETY: ends the hook thread's message loop; it unhooks itself.
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));

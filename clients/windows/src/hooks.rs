@@ -9,7 +9,9 @@
 //! and counts as the user's, which is the safe side. Background mode posts
 //! window messages that never pass through these hooks.
 
-use freefall_client_core::safety::{UserEvent, UserEventKind};
+use std::collections::VecDeque;
+
+use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
 
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -55,11 +57,76 @@ pub fn hooks_lost(t: f64) -> [UserEvent; 1] {
     [UserEvent::monitor_lost(t)]
 }
 
+/// How long the agent's own keys, buttons and wheels may take to come back
+/// through the hooks (s). Windows calls a low-level hook within
+/// LowLevelHooksTimeout (1 s at most) or removes it for good, without
+/// telling anyone.
+pub const HEARTBEAT_S: f64 = 2.0;
+
+/// The most batches [`Heartbeat`] keeps waiting for.
+const HEARTBEAT_KEEP: usize = 4096;
+
+/// Watches for hooks Windows removed without notice. Every key, button and
+/// wheel record the agent posts carries EVENT_TAG and comes back through
+/// WH_KEYBOARD_LL or WH_MOUSE_LL while they work. A batch the agent posted
+/// over [`HEARTBEAT_S`] ago, with none of its presses seen since (the
+/// hooks never saw the agent press anything after it went out), means the
+/// hooks are gone: Esc twice could no longer be seen. Times are taken
+/// before a batch goes out, so a hook that answers before SendInput returns
+/// still counts. A press another program swallows is forgiven by the next
+/// one the hooks see.
+#[derive(Debug, Default)]
+pub struct Heartbeat {
+    /// When each batch with presses went out, oldest first, until the
+    /// hooks see one of the agent's presses after it.
+    waiting: VecDeque<f64>,
+}
+
+impl Heartbeat {
+    pub const fn new() -> Heartbeat {
+        Heartbeat {
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// A batch with key, button or wheel records went out; `t` was taken
+    /// before it was sent.
+    pub fn posted(&mut self, t: f64) {
+        if self.waiting.len() < HEARTBEAT_KEEP {
+            self.waiting.push_back(t);
+        }
+    }
+
+    /// Whether the hooks are gone at `now`: a batch went out more than
+    /// [`HEARTBEAT_S`] ago and they saw none of the agent's presses since
+    /// (`seen`: when they last saw one).
+    pub fn lost(&mut self, seen: Option<f64>, now: f64) -> bool {
+        while let (Some(&t), Some(seen)) = (self.waiting.front(), seen)
+            && t <= seen
+        {
+            self.waiting.pop_front();
+        }
+        self.waiting.front().is_some_and(|&t| now - t > HEARTBEAT_S)
+    }
+
+    /// A new monitor: nothing waits.
+    pub fn clear(&mut self) {
+        self.waiting.clear();
+    }
+}
+
+/// One of the agent's own presses coming back through the hooks: its tag,
+/// and a key, a button or a wheel, not a pointer move (a move to where the
+/// pointer already is may never reach them).
+pub fn agent_press(e: &UserEvent) -> bool {
+    e.tag == EVENT_TAG && e.kind != UserEventKind::MouseMove
+}
+
 /// Input that stops a typed line in drive mode: a key or button press or a
 /// scroll by the user, not the agent's own tagged input. Releases and plain
 /// pointer moves do not count.
 pub fn counts_as_user_input(e: &UserEvent) -> bool {
-    e.tag != freefall_client_core::safety::EVENT_TAG
+    e.tag != EVENT_TAG
         && matches!(
             e.kind,
             UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll
@@ -151,6 +218,54 @@ mod tests {
         assert_eq!(mouse(WM_MOUSEHWHEEL, 0, 0.0).unwrap().kind, UserEventKind::Scroll);
         assert!(mouse(0x0999, 0, 0.0).is_none());
         assert!(keyboard(0x0999, VK_ESCAPE, 0, 0.0).is_none());
+    }
+
+    #[test]
+    fn presses_the_hooks_never_see_again_mean_windows_removed_them() {
+        // rr-safety-silent-hook-removal-undetected: a batch posted at 10 s.
+        let mut beat = Heartbeat::new();
+        assert!(!beat.lost(None, 100.0), "nothing posted, nothing to miss");
+        beat.posted(10.0);
+        assert!(!beat.lost(None, 10.5), "still on its way");
+        assert!(!beat.lost(None, 10.0 + HEARTBEAT_S), "just in time");
+        assert!(beat.lost(None, 12.5), "never seen: the hooks are gone");
+        assert!(
+            beat.lost(Some(9.9), 12.5),
+            "a press seen before it went out says nothing"
+        );
+        // Seen after it went out, even before SendInput returned: alive.
+        assert!(!beat.lost(Some(10.0), 12.5));
+        assert!(!beat.lost(None, 50.0), "and forgotten");
+        // A press another program swallowed is forgiven by the next one seen.
+        beat.posted(20.0);
+        beat.posted(20.3);
+        assert!(!beat.lost(Some(20.4), 30.0));
+        // Typing goes on while the hooks are gone: the first unseen batch counts.
+        beat.posted(40.0);
+        beat.posted(41.0);
+        beat.posted(42.5);
+        assert!(beat.lost(Some(20.4), 42.6));
+        beat.clear();
+        assert!(!beat.lost(None, 99.0), "a new monitor starts over");
+        // Only the agent's tagged keys, buttons and wheels come back as presses.
+        let tagged = |kind| UserEvent {
+            kind,
+            tag: EVENT_TAG,
+            t: 0.0,
+        };
+        assert!(agent_press(&tagged(UserEventKind::KeyDown { escape: false })));
+        assert!(agent_press(&tagged(UserEventKind::KeyUp)));
+        assert!(agent_press(&tagged(UserEventKind::MouseDown)));
+        assert!(agent_press(&tagged(UserEventKind::MouseUp)));
+        assert!(agent_press(&tagged(UserEventKind::Scroll)));
+        assert!(
+            !agent_press(&tagged(UserEventKind::MouseMove)),
+            "a move may not come back"
+        );
+        assert!(
+            !agent_press(&mouse(WM_LBUTTONDOWN, 0, 0.0).unwrap()),
+            "the user's own click"
+        );
     }
 
     #[test]

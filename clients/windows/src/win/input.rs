@@ -212,14 +212,25 @@ fn input(r: &Record) -> Option<INPUT> {
     })
 }
 
-/// One SendInput call; returns how many records Windows accepted.
+/// One SendInput call; returns how many records Windows accepted. The keys,
+/// buttons and wheels among them must come back through the input hooks
+/// ([`monitor::note_posted`]): Windows may have removed the hooks silently.
 fn send(records: &[Record]) -> usize {
     let inputs: Vec<INPUT> = records.iter().filter_map(input).collect();
     if inputs.is_empty() {
         return records.len();
     }
+    let sent_at = monitor::clock();
     // SAFETY: a slice of fully initialized INPUT records.
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
+    let taken: Vec<Record> = records
+        .iter()
+        .filter(|r| !matches!(r, Record::Sleep { .. }))
+        .take(sent)
+        .cloned()
+        .collect();
+    monitor::note_posted(keys::presses(&taken), sent_at);
+    sent
 }
 
 /// The virtual screen and the foreground thread's keyboard layout.
@@ -355,31 +366,6 @@ impl Input for WinInput {
 type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
 
 impl WinInput {
-    /// Before a question shows (CC-4): lets go of the mouse buttons the
-    /// agent holds, a button first going back to where it went down, and
-    /// nothing else (`keys::button_let_go_events`). Held keys stay down, so
-    /// the step the user approves runs with them. Returns the buttons let
-    /// go (none: nothing to do); allowed while a question is open, as every
-    /// letting go is. Forgotten either way, as `release_with` does.
-    pub fn let_go_buttons(&mut self) -> Result<Vec<String>, String> {
-        let events = keys::button_let_go_events(&self.held);
-        if events.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (screen, _) = screen_and_layout();
-        let records = keys::button_let_go_records(&self.held, screen);
-        let before = self.held.names();
-        for e in &events {
-            self.held.apply(e);
-        }
-        let after = self.held.names();
-        let released: Vec<String> = before.into_iter().filter(|name| !after.contains(name)).collect();
-        if send(&records) < records.len() {
-            return Err(format!("input: Windows blocked releasing {}", released.join(", ")));
-        }
-        Ok(released)
-    }
-
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         if self.held.is_empty() {
             return Ok(Vec::new());
@@ -419,13 +405,5 @@ mod tests {
         // Cleared: background goes on to its own checks (no target here).
         let no_target: Result<&'static str, String> = Err("no_target_app".into());
         assert_eq!(input.post(&[], Mode::Background, None), no_target);
-    }
-
-    #[test]
-    fn with_no_button_held_a_question_lets_go_of_nothing() {
-        // Nothing held: no SendInput call at all, and nothing to report.
-        let mut input = WinInput::default();
-        assert_eq!(input.let_go_buttons(), Ok(Vec::new()));
-        assert!(input.held().is_empty());
     }
 }

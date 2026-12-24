@@ -142,6 +142,16 @@ pub mod reasons {
     /// The user-input monitor is gone, so nothing sees Esc twice any more:
     /// the stop stays until Freefall starts again, and Resume is refused.
     pub const MONITOR_LOST: &str = crate::safety::MONITOR_LOST;
+    /// Asked while the agent held a mouse button (a drag): the button is let
+    /// go and the step denied at once, since it can no longer run as asked.
+    /// The question never shows.
+    pub const MID_DRAG: &str = "the agent held a mouse button when it asked";
+    /// The keys the agent held could not be let go before the question
+    /// showed: nobody can tell what is still down, so the step is denied at
+    /// once and the question never shows.
+    pub const NOT_LET_GO: &str = "Freefall could not let go of the keys the agent held";
+    /// The user's yes came after the question's time was up: it counts as no.
+    pub const TOO_LATE: &str = "your answer came after the time was up";
 }
 
 /// A `confirm.request` the app UI shows until the user answers or it closes.
@@ -187,35 +197,34 @@ struct Pending {
     confirm: PendingConfirm,
     /// On the session clock ([`Client::now`]).
     deadline: f64,
+    /// Keys the agent held when the brain asked, let go of before the
+    /// question showed: they go down again just before the line it asks
+    /// about, if the user approves it.
+    parked: Vec<String>,
 }
 
-/// Frame mappings are kept this long (s, session clock). A line the user
-/// approves arrives with the frame the brain planned it on before it asked,
-/// up to [`CONFIRM_WAIT_MAX_S`] earlier, while idle frames go on.
-const KEEP_FRAMES_S: f64 = CONFIRM_WAIT_MAX_S + 30.0;
-/// The newest few mappings are kept however old they are.
-const KEEP_FRAMES_MIN: usize = 16;
-/// Never more mappings than this (each is six numbers): 90 s even at ten
-/// frames a second.
-const KEEP_FRAMES_MAX: usize = 1024;
+/// Frame mappings are kept by count, never by age. A line the user approves
+/// arrives with the frame the brain planned it on, and one act plans every
+/// line on its first frame: each line that asks may wait up to
+/// [`CONFIRM_WAIT_MAX_S`] while idle frames go on, so a frame several
+/// minutes old is still needed. A mapping is six numbers: the newest 4096
+/// are over an hour of idle frames at one a second, and minutes at ten.
+const KEEP_FRAMES: usize = 4096;
 const KEEP_TABLES: usize = 8;
+/// The questions that ran out of time lately: a yes for one of them still
+/// tells the UI it came too late.
+const KEEP_TIMED_OUT: usize = 16;
 
-/// A frame that went out: its seq, when it was captured (session clock) and
-/// how its pixels map to global points.
+/// A frame that went out: its seq, and how its pixels map to global points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SentFrame {
     seq: u32,
-    at: f64,
     mapping: Mapping,
 }
 
-/// Forget the mappings no line can need any more: past the newest
-/// [`KEEP_FRAMES_MIN`], those older than [`KEEP_FRAMES_S`] at `now`, and
-/// never more than [`KEEP_FRAMES_MAX`].
-fn evict_frames(frames: &mut VecDeque<SentFrame>, now: f64) {
-    while frames.len() > KEEP_FRAMES_MAX
-        || (frames.len() > KEEP_FRAMES_MIN && frames.front().is_some_and(|f| now - f.at > KEEP_FRAMES_S))
-    {
+/// Forget the mappings past the newest [`KEEP_FRAMES`], however recent.
+fn evict_frames(frames: &mut VecDeque<SentFrame>) {
+    while frames.len() > KEEP_FRAMES {
         frames.pop_front();
     }
 }
@@ -333,6 +342,13 @@ pub struct Client<T: Transport> {
     grace_after_t: Option<f64>,
     /// The newest monitor time seen so far.
     last_input_t: Option<f64>,
+    /// Keys let go of before a question showed, and the cmd_id of the line
+    /// it asked about, once the user approved it: they go down again just
+    /// before that line runs. Any other command, a stop or a takeover, the
+    /// task's end, or Drive consent turned off forgets them: they stay up.
+    press_again: Option<(String, Vec<String>)>,
+    /// The questions that ran out of time lately, newest last.
+    timed_out: VecDeque<String>,
 }
 
 impl<T: Transport> Client<T> {
@@ -377,6 +393,8 @@ impl<T: Transport> Client<T> {
             grace_until: None,
             grace_after_t: None,
             last_input_t: None,
+            press_again: None,
+            timed_out: VecDeque::new(),
         }
     }
 
@@ -567,13 +585,12 @@ impl<T: Transport> Client<T> {
         self.send(ev::FRAME_META, &meta)?;
         self.frames.push_back(SentFrame {
             seq,
-            at: captured,
             mapping: Mapping {
                 region: plan.region,
                 frame: size,
             },
         });
-        evict_frames(&mut self.frames, captured);
+        evict_frames(&mut self.frames);
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
         }
@@ -653,6 +670,7 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    self.press_again = None;
                     // The brain stopped what the user took over from, and
                     // nothing it asked waits for an answer any more.
                     self.takeover_pending = false;
@@ -782,6 +800,13 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        // The keys let go of before the user approved this very line go down
+        // again just before it; for any other command they stay up.
+        let parked = self
+            .press_again
+            .take()
+            .filter(|(cmd_id, _)| *cmd_id == c.cmd_id)
+            .map(|(_, keys)| keys);
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
@@ -793,6 +818,11 @@ impl<T: Transport> Client<T> {
         // The mode this line runs in: a dry-run line in an acting session is
         // planned and posts nothing, as the Mac client simulates it.
         let mode = safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        if let Some(keys) = parked
+            && mode == Mode::Drive
+        {
+            self.press_again(&keys, target)?;
+        }
         if line.is_element() {
             return self.run_element(c, &line, mode);
         }
@@ -837,6 +867,34 @@ impl<T: Transport> Client<T> {
                         cmd_id: c.cmd_id.clone(),
                         hint,
                     });
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The keys the agent held when the brain asked about the line that runs
+    /// now, let go of while the user read the question: down again, in the
+    /// order they first went down, before the line's own events. A post that
+    /// fails lets go of what it pressed, and the line does not run.
+    fn press_again(&mut self, keys: &[String], target: Option<TargetBinding>) -> Result<(), String> {
+        let events: Vec<plan::PlannedEvent> = keys
+            .iter()
+            .filter(|key| plan::mouse_button(key).is_none())
+            .map(|key| plan::PlannedEvent::KeyDown { key: key.clone() })
+            .collect();
+        if events.is_empty() {
+            return Ok(());
+        }
+        match self.b.input.post(&events, Mode::Drive, target) {
+            Ok(_) => {
+                self.log.push(format!("pressed again for the approved line: {keys:?}"));
+                Ok(())
+            }
+            Err(e) => {
+                let released = self.release_input();
+                if !released.is_empty() {
+                    self.log.push(format!("released after a failed post: {released:?}"));
                 }
                 Err(e)
             }
@@ -994,11 +1052,14 @@ impl<T: Transport> Client<T> {
     /// twice applies in every mode, always. Both let go of whatever the agent
     /// holds.
     ///
-    /// The user's pointer on its way to a question is no takeover: while a
-    /// question waits for them and nothing runs, keys the agent holds for the
-    /// line it asks about stay down and only a held button (a drag) makes the
-    /// pointer a takeover. Right after an answer, their hand leaving the
-    /// question is none either: moves only, for `cfg.takeover_grace_s`.
+    /// While a question waits, nothing runs and the agent holds nothing: in
+    /// Drive the keys it held went up before the question showed (they go
+    /// down again only for the line the user approves), and a held button (a
+    /// drag) made the question a no at once. So the user's pointer on its way
+    /// to the question, and their own clicks, scrolls and keys elsewhere, are
+    /// no takeover and carry none of the agent's keys. Right after an answer,
+    /// their hand leaving the question is no takeover either: moves only, for
+    /// `cfg.takeover_grace_s`.
     ///
     /// A monitor that reports itself lost ([`UserEventKind::MonitorLost`])
     /// stops the session for good: nothing would see Esc twice any more.
@@ -1010,14 +1071,8 @@ impl<T: Transport> Client<T> {
         self.last_input_t = Some(self.last_input_t.map_or(e.t, |t| t.max(e.t)));
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let planning = self.planning && self.cfg.mode == Mode::Drive;
-        let held = self.b.input.held();
-        let acting = planning || !self.queue.is_empty() || !held.is_empty();
-        let pointer = matches!(
-            e.kind,
-            UserEventKind::MouseMove | UserEventKind::MouseDown | UserEventKind::MouseUp | UserEventKind::Scroll
-        );
-        let answering = pointer && !self.pending.is_empty() && self.queue.is_empty() && !holds_button(&held);
-        let busy = interrupts && !self.stopped && !self.takeover_pending && acting && !answering && !leaving;
+        let acting = planning || !self.queue.is_empty() || !self.b.input.held().is_empty();
+        let busy = interrupts && !self.stopped && !self.takeover_pending && acting && !leaving;
         let d = self.arbiter.observe(e, busy);
         match d {
             Decision::Ignore => {}
@@ -1084,6 +1139,8 @@ impl<T: Transport> Client<T> {
         }
         self.planning = false;
         let released = self.release_input();
+        // Keys let go of for a question stay up: nothing is pressed again.
+        self.press_again = None;
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         self.refuse(cmd_ids.clone(), "bad_command: interrupted by the user");
@@ -1154,6 +1211,7 @@ impl<T: Transport> Client<T> {
     pub fn set_drive_consent(&mut self, on: bool) -> Result<(), String> {
         self.cfg.drive_consent = on;
         if !on {
+            self.press_again = None;
             let released = self.release_input();
             if !released.is_empty() {
                 self.log
@@ -1167,14 +1225,36 @@ impl<T: Transport> Client<T> {
     /// waits (unknown, answered, or out of time, which is a no). While stopped,
     /// or after a takeover, a yes counts as a no. Whatever the answer, the
     /// user's pointer then leaves the question: its moves are no takeover for
-    /// `cfg.takeover_grace_s`.
+    /// `cfg.takeover_grace_s`. A yes that comes after the question's time is
+    /// up closes it as [`reasons::TOO_LATE`], also when it already closed as
+    /// timed out, so the UI can say why nothing runs. A yes to a question
+    /// asked while the agent held keys has the line it asks about press them
+    /// again first.
     pub fn answer_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
         self.grace_until = Some(self.now() + self.cfg.takeover_grace_s);
         self.grace_after_t = self.last_input_t;
         let Some(i) = self.pending.iter().position(|p| p.confirm.confirm_id == confirm_id) else {
+            if let Some(late) = self.timed_out.iter().position(|id| id == confirm_id)
+                && approved
+            {
+                // The brain already heard no; only the UI hears why.
+                self.timed_out.remove(late);
+                self.events.push(AppEvent::ConfirmClosed {
+                    confirm_id: confirm_id.to_string(),
+                    approved: false,
+                    reason: reasons::TOO_LATE.into(),
+                });
+            }
             return Ok(false);
         };
         if self.pending[i].deadline <= self.now() {
+            let p = self.pending.remove(i);
+            let why = if approved {
+                reasons::TOO_LATE
+            } else {
+                reasons::TIMED_OUT
+            };
+            self.close_confirm(p.confirm.confirm_id, false, why)?;
             self.expire_confirms()?;
             return Ok(false);
         }
@@ -1188,6 +1268,12 @@ impl<T: Transport> Client<T> {
             (true, reasons::APPROVED)
         };
         let p = self.pending.remove(i);
+        if yes
+            && !p.parked.is_empty()
+            && let Some(cmd_id) = p.confirm.cmd_id.clone()
+        {
+            self.press_again = Some((cmd_id, p.parked));
+        }
         self.close_confirm(p.confirm.confirm_id, yes, why)?;
         Ok(true)
     }
@@ -1200,6 +1286,10 @@ impl<T: Transport> Client<T> {
         self.pending = waiting;
         let mut result = Ok(());
         for p in over {
+            self.timed_out.push_back(p.confirm.confirm_id.clone());
+            while self.timed_out.len() > KEEP_TIMED_OUT {
+                self.timed_out.pop_front();
+            }
             result = result.and(self.close_confirm(p.confirm.confirm_id, false, reasons::TIMED_OUT));
         }
         result
@@ -1219,8 +1309,12 @@ impl<T: Transport> Client<T> {
     /// A `confirm.request`. Without a UI the policy answers at once (deny by
     /// default). With one it waits for the user: the brain's countdown, never
     /// over a minute, ending [`CONFIRM_MARGIN_S`] before the brain's. While
-    /// stopped or after a takeover it is a no at once, and in Drive also while
-    /// the agent holds a mouse button (a drag), which is let go first.
+    /// stopped or after a takeover it is a no at once. In Drive, keys the
+    /// agent holds go up before the question shows, so nothing the user does
+    /// meanwhile carries them, and go down again just before the line it asks
+    /// about if the user approves it; a held mouse button (a drag) is let go
+    /// and the question is a no at once, which the UI hears
+    /// ([`reasons::MID_DRAG`]).
     fn ask_user(&mut self, r: &ConfirmRequest) -> Result<(), String> {
         let held_back = self.stopped || self.takeover_pending;
         if !self.cfg.confirm_ui || held_back {
@@ -1237,23 +1331,36 @@ impl<T: Transport> Client<T> {
         if self.pending.iter().any(|p| p.confirm.confirm_id == r.confirm_id) {
             return Ok(()); // asked again: the first question stands
         }
-        if self.cfg.mode == Mode::Drive && holds_button(&self.b.input.held()) {
+        let mut parked = Vec::new();
+        let held = self.b.input.held();
+        if self.cfg.mode == Mode::Drive && holds_button(&held) {
             // Mid-drag, the user's pointer on its way to the question would
             // move what the agent drags. Let go as a stop does (where the
-            // button went down) and say no at once: the line asked about can
-            // no longer run as summarized.
+            // button went down) and say no at once, to the UI too: the line
+            // asked about can no longer run as summarized.
             let released = self.release_input();
             self.log.push(format!(
                 "confirm false: asked mid-drag, released {released:?}: {}",
                 r.summary
             ));
-            return self.send(
-                ev::CONFIRM_REPLY,
-                &ConfirmReply {
-                    confirm_id: r.confirm_id.clone(),
-                    approved: false,
-                },
-            );
+            return self.close_confirm(r.confirm_id.clone(), false, reasons::MID_DRAG);
+        }
+        if self.cfg.mode == Mode::Drive && !held.is_empty() {
+            // Keys the agent holds go up before the question shows: the
+            // user's clicks, scrolls and keys while it waits must not carry
+            // them (a click becomes Ctrl+click). The line asked about gets
+            // them back once the user approves it (`press_again`).
+            match self.b.input.let_go() {
+                Ok(released) => {
+                    self.log.push(format!("let go before a question: {released:?}"));
+                    parked = released;
+                }
+                Err(e) => {
+                    // What is still down is unknown: no question can show.
+                    self.log.push(format!("confirm false: letting go failed: {e}"));
+                    return self.close_confirm(r.confirm_id.clone(), false, reasons::NOT_LET_GO);
+                }
+            }
         }
         // No usable countdown (NaN) waits the longest; one already over is a
         // no. Not a plain clamp, which would keep a NaN. The brain started
@@ -1274,6 +1381,7 @@ impl<T: Transport> Client<T> {
         self.pending.push(Pending {
             confirm: confirm.clone(),
             deadline: self.now() + wait,
+            parked,
         });
         self.events.push(AppEvent::Confirm(confirm));
         Ok(())
@@ -1374,45 +1482,37 @@ mod tests {
         }
     }
 
-    /// Frames 1..=n, one a second, frame `seq` mapping a region `seq` wide.
+    /// Frames 1..=n, frame `seq` mapping a region `seq` wide.
     fn frames(n: u32) -> VecDeque<SentFrame> {
         (1..=n)
             .map(|seq| SentFrame {
                 seq,
-                at: seq as f64,
                 mapping: mapping(seq),
             })
             .collect()
     }
 
     #[test]
-    fn frame_mappings_are_kept_for_as_long_as_a_question_can_wait() {
-        // One frame a second for two minutes: the last 90 s stay.
+    fn a_frame_minutes_old_still_maps_the_line_planned_on_it() {
+        // CC-1: one act plans every line on its first frame, and each line
+        // that asks may wait a minute while idle frames go on, one a second.
+        // From 0 to 200 s old, every frame stays, and a click planned on the
+        // frame of 120 s ago runs on that frame.
         let mut f = VecDeque::new();
-        for sent in frames(120) {
+        for sent in frames(201) {
             f.push_back(sent);
-            evict_frames(&mut f, sent.at);
+            evict_frames(&mut f);
         }
-        assert_eq!(f.front().map(|s| s.seq), Some(30), "90 s back from 120 s");
-        assert_eq!(f.len(), 91);
-        // Old ones go only past the newest 16, however old those are.
-        let mut f = frames(20);
-        evict_frames(&mut f, 10_000.0);
-        assert_eq!(
-            f.iter().map(|s| s.seq).collect::<Vec<_>>(),
-            (5..=20).collect::<Vec<_>>()
-        );
-        // Never more than the cap, even when they are all recent.
-        let mut f: VecDeque<SentFrame> = (1..=2000)
-            .map(|seq| SentFrame {
-                seq,
-                at: 50.0,
-                mapping: mapping(1),
-            })
-            .collect();
-        evict_frames(&mut f, 50.0);
-        assert_eq!(f.len(), KEEP_FRAMES_MAX);
-        assert_eq!(f.front().map(|s| s.seq), Some(2001 - KEEP_FRAMES_MAX as u32));
+        assert_eq!(f.len(), 201, "no frame is too old");
+        let old = 201 - 120;
+        assert_eq!(mapping_for(&f, 201, old, true), Some(mapping(old)), "120 s old");
+        assert_eq!(mapping_for(&f, 201, 1, true), Some(mapping(1)), "200 s old");
+        // Only the count is bounded: past the newest KEEP_FRAMES, however recent.
+        let mut f = frames(KEEP_FRAMES as u32 + 100);
+        evict_frames(&mut f);
+        assert_eq!(f.len(), KEEP_FRAMES);
+        assert_eq!(f.front().map(|s| s.seq), Some(101));
+        assert_eq!(mapping_for(&f, KEEP_FRAMES as u32 + 100, 100, true), None, "gone");
     }
 
     #[test]

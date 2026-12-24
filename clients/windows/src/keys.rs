@@ -544,22 +544,18 @@ pub fn let_go_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) 
     records_each(&held.let_go_events(), screen, layout)
 }
 
-/// What the app lets go of before it shows a question while the agent holds
-/// a mouse button (a drag): the button goes back to where it went down and
-/// up, as a stop lets it go (`Held::let_go_events`), and nothing else. Keys
-/// the agent holds stay down, so the step the user approves runs with the
-/// keys its summary names. Empty when no button is held.
-pub fn button_let_go_events(held: &Held) -> Vec<PlannedEvent> {
-    held.let_go_events()
-        .into_iter()
-        .filter(|e| matches!(e, PlannedEvent::MouseMove { .. } | PlannedEvent::MouseUp { .. }))
-        .collect()
-}
-
-/// The records for [`button_let_go_events`]. A move that cannot map (its
-/// point is off the screen now) is left out, so the buttons still go up.
-pub fn button_let_go_records(held: &Held, screen: VirtualScreen) -> Vec<Record> {
-    records_each(&button_let_go_events(held), screen, &|_| None)
+/// How many of `records` the low-level hooks see come back as a key, a
+/// button or a wheel (`hooks::agent_press`): all but pointer moves and
+/// pauses.
+pub fn presses(records: &[Record]) -> usize {
+    records
+        .iter()
+        .filter(|r| match r {
+            Record::Key { .. } => true,
+            Record::Mouse { flags, .. } => flags & MOUSEEVENTF_MOVE == 0,
+            Record::Sleep { .. } => false,
+        })
+        .count()
 }
 
 fn records_each(events: &[PlannedEvent], screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
@@ -1645,50 +1641,23 @@ mod tests {
     }
 
     #[test]
-    fn a_question_lets_go_of_a_held_button_and_keeps_the_keys() {
-        // CC-4: `hold shift`, `move 10 72`, `hold mouse`, `move 70 74`, then
-        // the brain asks. The button goes back and up; shift stays down, so
-        // an approved `press delete (held: shift)` still runs as Shift+Delete.
-        let mut held = Held::default();
-        let (down, now) = ((10.0, 72.0), (70.0, 74.0));
-        for e in [
-            PlannedEvent::KeyDown { key: "shift".into() },
-            PlannedEvent::MouseMove { x: down.0, y: down.1 },
+    fn every_record_but_a_move_comes_back_through_the_hooks_as_a_press() {
+        // rr-safety-silent-hook-removal-undetected: what the heartbeat waits
+        // for after a click, a scroll and two typed characters.
+        let events = [
+            PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
             PlannedEvent::MouseDown { button: Button::Left },
-            PlannedEvent::MouseMove { x: now.0, y: now.1 },
-        ] {
-            held.apply(&e);
-        }
-        let events = button_let_go_events(&held);
-        assert_eq!(
-            events,
-            [
-                PlannedEvent::MouseMove { x: down.0, y: down.1 },
-                PlannedEvent::MouseUp { button: Button::Left }
-            ]
-        );
-        for e in &events {
-            held.apply(e);
-        }
-        assert_eq!(held.names(), ["shift"], "only the button went up");
-        assert!(button_let_go_events(&held).is_empty(), "keys alone: nothing to let go");
-        assert!(button_let_go_events(&Held::default()).is_empty());
-        held.apply(&PlannedEvent::MouseMove { x: down.0, y: down.1 });
-        held.apply(&PlannedEvent::MouseDown { button: Button::Left });
-        let records = button_let_go_records(&held, SCREEN);
-        assert_eq!(records.len(), 2, "a move and a button up, no key: {records:?}");
-        assert!(records.iter().all(|r| matches!(r, Record::Mouse { .. })), "{records:?}");
-        // The screen shrank under the press point: the button still goes up.
-        let records = button_let_go_records(&held, [0, 0, 8, 8]);
-        assert_eq!(
-            records,
-            [Record::Mouse {
-                dx: 0,
-                dy: 0,
-                data: 0,
-                flags: 0x0004
-            }]
-        );
+            PlannedEvent::MouseUp { button: Button::Left },
+            PlannedEvent::Scroll { dx: 0, dy: -3 },
+            PlannedEvent::KeyDown { key: "shift".into() },
+            PlannedEvent::Unicode { text: "ab".into() },
+            PlannedEvent::Sleep { ms: 5 },
+        ];
+        let records = records(&events, SCREEN).unwrap();
+        assert_eq!(records.len(), 10, "{records:?}");
+        assert_eq!(presses(&records), 8, "all but the move and the pause");
+        assert_eq!(presses(&records[..1]), 0, "a move alone may never come back");
+        assert_eq!(presses(&[]), 0);
     }
 
     #[test]

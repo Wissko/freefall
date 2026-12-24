@@ -1091,6 +1091,16 @@ fn ask(brain: &mut Brain, c: &mut Client<MemTransport>, id: &str, countdown_s: f
     c.pump(T).unwrap();
 }
 
+/// The brain asks about the line `cmd_id` before it sends it, as its gate
+/// does: the line comes later with that same cmd_id, if the user says yes.
+fn ask_about(brain: &mut Brain, c: &mut Client<MemTransport>, id: &str, cmd_id: &str, summary: &str) {
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": id, "cmd_id": cmd_id, "summary": summary, "countdown_s": 60.0}),
+    );
+    c.pump(T).unwrap();
+}
+
 fn reply(id: &str, approved: bool) -> Value {
     json!({"confirm_id": id, "approved": approved})
 }
@@ -1158,7 +1168,7 @@ fn a_question_closes_here_a_second_before_the_brain_gives_up() {
         "within the brain's time, not ours"
     );
     assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
-    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::TIMED_OUT)]);
+    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::TOO_LATE)]);
     // A second or less leaves no time here at all.
     ask(&mut brain, &mut c, "k2", 1.0);
     c.expire_confirms().unwrap();
@@ -1198,8 +1208,8 @@ fn a_line_approved_after_a_long_read_runs_on_the_frame_it_was_planned_on() {
 #[test]
 fn past_the_frames_kept_only_lines_without_coordinates_still_run() {
     let (mut c, mut brain, h) = drive_session();
-    // Many more frames than are ever kept: frame 1 is long gone.
-    for n in 0..1100 {
+    // More frames than are ever kept (4096, by count): frame 1 is gone.
+    for n in 0..4200 {
         assert!(c.capture_once().unwrap());
         if n % 100 == 0 {
             while !brain.idle() {}
@@ -1240,48 +1250,184 @@ fn past_the_frames_kept_only_lines_without_coordinates_still_run() {
 }
 
 #[test]
-fn a_question_asked_while_the_agent_holds_a_key_is_answered_with_the_pointer() {
-    // The brain asks with shift held on purpose: "press delete (held: shift)".
+fn a_question_lets_go_of_held_keys_and_the_approved_line_presses_them_again() {
+    // rr-safety-held-keys-under-user-pointer-during-question: the act is
+    // `hold ctrl`, `click A`, `click B`, `press delete`, and the gate asks
+    // "press delete (held: control)". While it waits, the user clicks file C
+    // and scrolls to check: none of it may be a Ctrl+click or a Ctrl+wheel.
     let (mut c, mut brain, h) = app_session();
-    command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("c1", "hold ctrl"),
+            cmd("c2", "click 10 10"),
+            cmd("c3", "click 20 10")
+        ]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    assert_eq!(h.held.borrow().names(), ["ctrl"]);
     label(&mut brain, &mut c, "Waiting for you");
-    ask(&mut brain, &mut c, "k1", 60.0);
     c.take_app_events();
-    // The user's hand goes to Allow and clicks it: no takeover, shift stays.
-    let to_allow = vec![
+    ask_about(&mut brain, &mut c, "k1", "c4", "press delete (held: control)");
+    assert!(h.held.borrow().is_empty(), "ctrl went up before the question showed");
+    assert_eq!(posted_lines(&h).last().map(String::as_str), Some("key_up ctrl"));
+    assert!(
+        matches!(&c.take_app_events()[..], [AppEvent::Confirm(p)] if p.cmd_id.as_deref() == Some("c4")),
+        "the question shows"
+    );
+    // The user's own clicks and scrolls elsewhere: no takeover, nothing held.
+    let elsewhere = vec![
         mv(2.0),
-        mv(2.05),
-        mv(2.1),
-        mv(2.15),
-        user(UserEventKind::Scroll, 2.18),
-        user(UserEventKind::MouseDown, 2.2),
-        user(UserEventKind::MouseUp, 2.25),
+        user(UserEventKind::MouseDown, 2.1),
+        user(UserEventKind::MouseUp, 2.15),
+        user(UserEventKind::Scroll, 2.3),
+        user(UserEventKind::Scroll, 2.35),
+        mv(2.4),
+        mv(2.45),
+        mv(2.5),
+        user(UserEventKind::MouseDown, 2.6),
+        user(UserEventKind::MouseUp, 2.65),
     ];
-    c.set_user_monitor(monitor(vec![to_allow]));
+    c.set_user_monitor(monitor(vec![elsewhere]));
     assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
     assert!(brain.idle(), "no NACK and no answer yet");
-    assert_eq!(h.held.borrow().names(), ["shift"]);
+    assert!(h.held.borrow().is_empty(), "nothing held during the wait");
+    // Allow: the line asked about runs as summarized, ctrl first.
     assert_eq!(c.answer_confirm("k1", true), Ok(true));
     assert_eq!(brain.expect("confirm.reply"), reply("k1", true));
-    // The line runs as the user approved it: with shift.
     label(&mut brain, &mut c, "Working");
-    let r = command(&mut brain, &mut c, json!([cmd("c2", "press delete")]));
+    let before = posted_lines(&h).len();
+    let r = command(&mut brain, &mut c, json!([cmd("c4", "press delete")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    assert_eq!(posted_lines(&h), ["key_down shift", "key_down delete", "key_up delete"]);
-    // A key while a question waits still takes over, and lets go.
-    label(&mut brain, &mut c, "Waiting for you");
-    ask(&mut brain, &mut c, "k2", 60.0);
-    c.take_app_events();
-    assert_eq!(c.on_user_event(KEY).unwrap(), Decision::Interrupt);
     assert_eq!(
-        brain.expect("computer.input.nack"),
-        json!({"scope": "user-input", "cmd_ids": [], "released": ["shift"]})
+        posted_lines(&h)[before..],
+        ["key_down ctrl", "key_down delete", "key_up delete"]
     );
+    assert_eq!(h.held.borrow().names(), ["ctrl"], "held again, as the brain expects");
+}
+
+#[test]
+fn keys_let_go_for_a_question_stay_up_unless_the_user_approves() {
+    // A no, no answer in time, a stop, the task's end, or another line: the
+    // keys the agent held stay up.
+    let hold_and_ask = |id: &str, countdown_s: f64| {
+        let (mut c, mut brain, h) = app_session();
+        command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+        let asked = json!({"confirm_id": id, "cmd_id": "c2", "summary": "press delete (held: shift)",
+            "countdown_s": countdown_s});
+        brain.say("confirm.request", asked);
+        c.pump(T).unwrap();
+        assert!(h.held.borrow().is_empty());
+        assert!(matches!(&c.take_app_events()[..], [AppEvent::Confirm(_)]));
+        (c, brain, h)
+    };
+    let pressed_after = |c: &mut Client<MemTransport>, brain: &mut Brain, h: &FakeHandles, line: Value| {
+        let before = posted_lines(h).len();
+        command(brain, c, json!([line]));
+        posted_lines(h)[before..].to_vec()
+    };
+    // Deny.
+    let (mut c, mut brain, h) = hold_and_ask("k1", 60.0);
+    assert_eq!(c.answer_confirm("k1", false), Ok(true));
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert_eq!(
+        pressed_after(&mut c, &mut brain, &h, cmd("c2", "press delete")),
+        ["key_down delete", "key_up delete"]
+    );
+    // No answer in time.
+    let (mut c, mut brain, h) = hold_and_ask("k2", 1.05);
+    std::thread::sleep(Duration::from_millis(80));
+    c.expire_confirms().unwrap();
     assert_eq!(brain.expect("confirm.reply"), reply("k2", false));
     assert_eq!(
-        c.take_app_events(),
-        [AppEvent::TookOver, closed("k2", false, reasons::TOOK_OVER)]
+        pressed_after(&mut c, &mut brain, &h, cmd("c2", "press delete")),
+        ["key_down delete", "key_up delete"]
     );
+    // Approved, then Esc twice before the line comes: it never runs, and
+    // after Resume the next line has no shift either.
+    let (mut c, mut brain, h) = hold_and_ask("k4", 60.0);
+    assert_eq!(c.answer_confirm("k4", true), Ok(true));
+    brain.expect("confirm.reply");
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert_eq!(c.on_user_event(esc(1.2)).unwrap(), Decision::KillAll);
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "escape", "cmd_ids": [], "released": []})
+    );
+    assert!(c.resume_input());
+    assert_eq!(
+        pressed_after(&mut c, &mut brain, &h, cmd("c2", "press delete")),
+        ["key_down delete", "key_up delete"]
+    );
+    // Approved, but the task ends first.
+    let (mut c, mut brain, h) = hold_and_ask("k5", 60.0);
+    assert_eq!(c.answer_confirm("k5", true), Ok(true));
+    brain.expect("confirm.reply");
+    label(&mut brain, &mut c, "Listening");
+    assert_eq!(
+        pressed_after(&mut c, &mut brain, &h, cmd("c2", "press delete")),
+        ["key_down delete", "key_up delete"]
+    );
+    // Approved, but another line comes first: the brain gave up on it.
+    let (mut c, mut brain, h) = hold_and_ask("k6", 60.0);
+    assert_eq!(c.answer_confirm("k6", true), Ok(true));
+    brain.expect("confirm.reply");
+    assert_eq!(
+        pressed_after(&mut c, &mut brain, &h, cmd("c3", "press a")),
+        ["key_down a", "key_up a"]
+    );
+    assert_eq!(
+        pressed_after(&mut c, &mut brain, &h, cmd("c2", "press delete")),
+        ["key_down delete", "key_up delete"]
+    );
+}
+
+#[test]
+fn a_question_whose_keys_cannot_be_let_go_is_a_no_at_once() {
+    // What is still down is unknown: the user's clicks could carry it, so
+    // the question never shows.
+    let (mut c, mut brain, h) = app_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+    *h.fail_release.borrow_mut() = true;
+    ask_about(&mut brain, &mut c, "k1", "c2", "press delete (held: shift)");
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::NOT_LET_GO)]);
+    assert_eq!(c.answer_confirm("k1", true), Ok(false), "nothing waits");
+}
+
+#[test]
+fn a_yes_after_the_time_is_up_tells_the_ui_it_came_too_late() {
+    // claude-correctness-CC-9: the window still showed a second or so when
+    // the user clicked Allow, but the session's time was up. Nothing runs,
+    // and the UI hears why, whether the question was still waiting or had
+    // already closed as timed out.
+    let (mut c, mut brain, _h) = app_session();
+    ask(&mut brain, &mut c, "k1", 1.05);
+    c.take_app_events();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(c.answer_confirm("k1", true), Ok(false));
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::TOO_LATE)]);
+    // Closed as timed out first, then the yes: the brain hears nothing more.
+    ask(&mut brain, &mut c, "k2", 1.05);
+    c.take_app_events();
+    std::thread::sleep(Duration::from_millis(80));
+    c.expire_confirms().unwrap();
+    assert_eq!(brain.expect("confirm.reply"), reply("k2", false));
+    assert_eq!(c.take_app_events(), [closed("k2", false, reasons::TIMED_OUT)]);
+    assert_eq!(c.answer_confirm("k2", true), Ok(false));
+    assert_eq!(c.take_app_events(), [closed("k2", false, reasons::TOO_LATE)]);
+    assert!(brain.idle(), "one reply per question");
+    // A late no is just a time-out; an answer to a question never asked is nothing.
+    ask(&mut brain, &mut c, "k3", 1.05);
+    c.take_app_events();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(c.answer_confirm("k3", false), Ok(false));
+    assert_eq!(c.take_app_events(), [closed("k3", false, reasons::TIMED_OUT)]);
+    brain.expect("confirm.reply");
+    assert_eq!(c.answer_confirm("k9", true), Ok(false));
+    assert!(c.take_app_events().is_empty());
 }
 
 #[test]
@@ -1301,10 +1447,9 @@ fn a_question_asked_mid_drag_is_a_no_at_once_and_the_drag_lets_go() {
     assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
     ask(&mut brain, &mut c, "k1", 60.0);
     assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
-    assert!(
-        !c.take_app_events().iter().any(|e| matches!(e, AppEvent::Confirm(_))),
-        "nothing to show"
-    );
+    // rr-win32-mid-drag-denial-silent: no question shows, but the UI hears
+    // why the step was denied.
+    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::MID_DRAG)]);
     assert!(h.held.borrow().is_empty());
     let posted = posted_lines(&h);
     assert_eq!(
@@ -1412,12 +1557,13 @@ fn a_lost_input_monitor_stops_for_good_and_resume_is_refused() {
     command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
     ask(&mut brain, &mut c, "k1", 60.0);
     c.take_app_events();
+    assert!(h.held.borrow().is_empty(), "shift went up before the question");
     // The monitor reports itself lost on every poll from then on.
     c.set_user_monitor(Box::new(|| vec![UserEvent::monitor_lost(3.0)]));
     assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
     assert_eq!(
         brain.expect("computer.input.nack"),
-        json!({"scope": "escape", "cmd_ids": [], "released": ["shift"]})
+        json!({"scope": "escape", "cmd_ids": [], "released": []})
     );
     assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
     let lost = AppEvent::Stopped {
@@ -1695,12 +1841,15 @@ fn after_a_takeover_what_the_brain_sent_before_it_heard_never_runs() {
     let (mut c, mut brain, h) = app_session();
     command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
     ask(&mut brain, &mut c, "k1", 60.0);
+    assert!(h.held.borrow().is_empty(), "shift went up before the question");
+    // The brain plans on meanwhile, so the user's key takes over, and the
+    // question waiting is a no.
+    label(&mut brain, &mut c, "Working");
     c.take_app_events();
-    // A key: while a question waits, the user's pointer goes to it.
     assert_eq!(c.on_user_event(KEY).unwrap(), Decision::Interrupt);
     assert_eq!(
         brain.expect("computer.input.nack"),
-        json!({"scope": "user-input", "cmd_ids": [], "released": ["shift"]})
+        json!({"scope": "user-input", "cmd_ids": [], "released": []})
     );
     assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
     assert_eq!(
@@ -1818,10 +1967,15 @@ fn a_client_that_ends_lets_go_and_says_no_to_what_waits() {
     let (mut c, mut brain, h) = app_session();
     command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
     ask(&mut brain, &mut c, "k1", 60.0);
+    command(&mut brain, &mut c, json!([cmd("c2", "hold control")]));
     drop(c);
     assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
     assert!(h.held.borrow().is_empty());
-    assert_eq!(h.released.borrow().last().unwrap(), &vec!["shift".to_string()]);
+    assert_eq!(h.released.borrow().last().unwrap(), &vec!["control".to_string()]);
+    assert!(
+        h.released.borrow().contains(&vec!["shift".to_string()]),
+        "before the question"
+    );
 }
 
 #[test]
