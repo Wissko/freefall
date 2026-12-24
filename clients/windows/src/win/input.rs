@@ -4,8 +4,11 @@
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
-//! and released (`keys::drive`, `Input::release_all`).
+//! and released (`keys::drive`, `Input::release_all`). Drive input never
+//! lands on Freefall's own windows (`keys::require_off_own_windows`), and
+//! nothing is posted while one of them waits for the user ([`INPUT_BLOCKED`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use freefall_client_core::backend::Input;
@@ -19,8 +22,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    GA_ROOT, GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -35,6 +39,30 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+}
+
+/// Set by the app while one of its windows waits for the user's answer (the
+/// Drive consent, a confirmation). Until it is cleared, every post in drive
+/// and background mode is refused (`keys::blocked_guard`) and a line being
+/// typed stops at its next character, so the agent's own input can never
+/// answer for the user. Letting go of what the agent holds (`release_all`,
+/// `let_go`) stays allowed: it presses nothing new, and a key left down
+/// would get in the user's way. Process-wide: the app's windows run on
+/// their own UI thread.
+pub static INPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+fn input_blocked() -> bool {
+    INPUT_BLOCKED.load(Ordering::SeqCst)
+}
+
+/// The process of the top-level window under a point (0: no window there).
+fn root_owner_at(x: f64, y: f64) -> u32 {
+    let point = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    // SAFETY: plain queries; a null window answers pid 0.
+    probe::pid_of(unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) })
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -211,6 +239,17 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        let mut cursor = POINT::default();
+        // SAFETY: plain reads; results are checked before use.
+        let (cursor, in_front) = unsafe {
+            let _ = GetCursorPos(&mut cursor);
+            (cursor, GetForegroundWindow())
+        };
+        let cursor = (cursor.x as f64, cursor.y as f64);
+        let me = std::process::id();
+        // Freefall's own windows answer to the user only, in full screen as
+        // in Private mode. Checked before anything is sent.
+        keys::require_off_own_windows(events, cursor, &root_owner_at, probe::pid_of(in_front), me)?;
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -219,12 +258,6 @@ impl WinInput {
         if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
-            let mut cursor = POINT::default();
-            // SAFETY: plain reads; results are checked before use.
-            let (cursor, front) = unsafe {
-                let _ = GetCursorPos(&mut cursor);
-                (cursor, GetForegroundWindow())
-            };
             let on_target = |x: f64, y: f64| {
                 // SAFETY: a plain query; the window is checked against the target.
                 owned_by(
@@ -237,12 +270,7 @@ impl WinInput {
                     target,
                 )
             };
-            keys::require_on_target(
-                events,
-                (cursor.x as f64, cursor.y as f64),
-                &on_target,
-                owned_by(front, target),
-            )?;
+            keys::require_on_target(events, cursor, &on_target, owned_by(in_front, target))?;
         }
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
@@ -266,6 +294,10 @@ impl WinInput {
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));
+                // A Freefall window that asks the user, or comes to the
+                // front, while the line types stops it here too.
+                keys::blocked_guard(input_blocked())?;
+                keys::own_front_guard(probe::pid_of(probe::hwnd(front())), me)?;
                 watch.check(held)
             },
         );
@@ -287,8 +319,14 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
-            Mode::Drive => self.drive(events, target),
+            Mode::Background => {
+                keys::blocked_guard(input_blocked())?;
+                background(events, target.ok_or("no_target_app")?)
+            }
+            Mode::Drive => {
+                keys::blocked_guard(input_blocked())?;
+                self.drive(events, target)
+            }
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
     }
@@ -323,5 +361,29 @@ impl WinInput {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_post_waits_for_the_users_answer() {
+        // Empty batches: nothing could go out even without the switch, and
+        // the refusal comes before any Win32 call.
+        let mut input = WinInput::default();
+        INPUT_BLOCKED.store(true, Ordering::SeqCst);
+        let drive = input.post(&[], Mode::Drive, None);
+        let background = input.post(&[], Mode::Background, None);
+        let released = input.release_all();
+        INPUT_BLOCKED.store(false, Ordering::SeqCst);
+        let waiting: Result<&'static str, String> = Err(keys::WAITING_FOR_USER.into());
+        assert_eq!(drive, waiting);
+        assert_eq!(background, waiting);
+        assert_eq!(released, Ok(Vec::new()), "letting go is never refused");
+        // Cleared: background goes on to its own checks (no target here).
+        let no_target: Result<&'static str, String> = Err("no_target_app".into());
+        assert_eq!(input.post(&[], Mode::Background, None), no_target);
     }
 }
