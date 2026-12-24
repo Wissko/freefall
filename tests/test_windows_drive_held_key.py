@@ -194,15 +194,15 @@ def test_a_late_report_of_a_key_this_act_let_go_does_not_refuse(monkeypatch):
             s.state["held"] = ["return"]  # no report after the release yet
 
     result, posted, asked, *_ = act(monkeypatch, ["hold return", "release return", "click 10 10"], on_posted=report)
-    # The question still names the key the report says is down: the gate
-    # judged the click with it (held_keys).
-    assert asked == ["hold return", "click 10 10 (held: return)"]
+    # The question names no key: in Windows Drive a question shows only with
+    # Shift, Ctrl, Alt or Win held, so the late report's return is up.
+    assert asked == ["hold return", "click 10 10"]
     assert posted == ["hold return", "release return", "click 10 10"]
 
 
 def test_release_all_lets_go_of_the_keys_the_client_reported(monkeypatch):
     result, posted, asked, *_ = act(monkeypatch, ["release all", "click 10 10"], reported=["enter"])
-    assert asked == ["click 10 10 (held: return)"]
+    assert asked == ["click 10 10"]
     assert posted == ["release all", "click 10 10"]
 
 
@@ -232,6 +232,27 @@ def test_a_key_the_client_reports_held_is_named_in_the_question(monkeypatch):
     assert held == set()
 
 
+@pytest.mark.parametrize("platform, mode", [("windows", "drive"), ("linux", "drive"), ("windows", "background")])
+def test_a_question_names_only_the_modifiers_a_windows_drive_step_can_run_under(monkeypatch, platform, mode):
+    """rr4f-held-suffix-names-keys-that-are-up: a late report of a key this act let
+    go of. In Windows Drive only Shift, Ctrl, Alt and Win are named, and a
+    reported modifier still is (the gate judged the line with it); other
+    clients and modes name every key as before."""
+
+    def report(s, line):
+        if line == "hold return":
+            s.state["held"] = ["ctrl", "return"]  # no report after the release yet
+
+    lines = ["hold ctrl", "hold return", "release return", "click 10 10"]
+    result, posted, asked, *_ = act(monkeypatch, lines, on_posted=report, platform=platform, mode=mode)
+    assert posted == lines
+    assert result[-1] == "click 10 10 (ok)"
+    if (platform, mode) == ("windows", "drive"):
+        assert asked[-1] == "click 10 10 (held: control)"
+    else:
+        assert asked[-1] == "click 10 10 (held: control, return)"
+
+
 def test_a_held_key_is_named_once_with_its_side(monkeypatch):
     result, posted, asked, *_ = act(monkeypatch, ["click 10 10"], reported=["rightcontrol", "control"])
     assert asked == ["click 10 10 (held: control)"]
@@ -259,7 +280,8 @@ def test_a_late_report_of_a_backspace_this_act_let_go_does_not_refuse(monkeypatc
     result, posted, asked, *_ = act(monkeypatch, lines, on_posted=report)
     assert posted == lines
     assert result[-1] == f"{step} (ok)"
-    assert asked[-1].startswith(step)
+    # Never "(held: delete)": the Backspace is up, and delete reads as the Delete key.
+    assert asked == [f"hold {word}", step]
 
 
 def test_a_refusal_names_backspace_and_not_the_delete_key_let_go(monkeypatch):
@@ -286,7 +308,7 @@ def test_a_press_of_a_held_key_lets_go_of_it(monkeypatch, after_press):
     result, posted, asked, *_ = act(monkeypatch, lines, on_posted=report, risk=0)
     assert posted == lines
     assert result[-1] == 'type "hello world" (ok)'
-    assert asked[-1].startswith('type "hello world"')
+    assert asked == ['type "hello world" (the focused element is unknown)']
 
 
 def test_a_press_lets_go_of_a_key_only_the_client_reported(monkeypatch):

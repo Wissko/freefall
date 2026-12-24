@@ -311,6 +311,16 @@ class WireGate(SafetyGate):
         # `hold ctrl` then `release control` with a client that kept ctrl.
         held = set(self.held)
         held |= self.reported_held() - {_unside(k) for k in held}
+        if s.mode == "drive" and resolve_platform(s.platform) == "windows" and "mouse" not in held:
+            # A Windows Drive question shows only while nothing but Shift,
+            # Ctrl, Alt or Win is held (the brain refuses any other key with
+            # held_key, refuses_held_key), and press_again presses only those
+            # again. Any other key named here is up already: the client's
+            # last report can predate a release, a press lets go of a held
+            # key, and a Windows brain names Backspace delete. Mid-drag the
+            # client says no without showing the question (MID_DRAG), and
+            # its log keeps every name.
+            held = {k for k in held if _unside(k) in WINDOWS_QUESTION_MODIFIERS}
         approved = await s.request(
             key,
             "confirm.request",
