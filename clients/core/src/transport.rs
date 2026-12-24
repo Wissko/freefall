@@ -61,6 +61,13 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
 /// up (at most 64 KiB each), so a busy brain is held back by TCP, not memory.
 const PIPE_CHUNKS: usize = 64;
 
+/// The longest one write to the brain may block (SO_SNDTIMEO). A brain that
+/// stops reading but keeps its socket open would otherwise hold the session
+/// thread in a write for good, and with it Esc twice, Stop and letting go of
+/// what the agent holds. A write that times out fails, which ends the
+/// session. An app that waits for its session thread to end waits longer.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// `timeout` from now, or a year from now when that would overflow.
 fn deadline_after(timeout: Duration) -> Instant {
     let now = Instant::now();
@@ -83,7 +90,9 @@ fn reader_gone() -> io::Error {
 /// in progress", os error 997), which ended the session. Instead one thread
 /// blocks in `read` with no timeout and hands each chunk over a channel;
 /// `recv` waits on the channel for at most its timeout. Writes stay blocking
-/// writes on the socket, as before. Dropping the pipe shuts the socket down;
+/// writes on the socket, each for at most [`WRITE_TIMEOUT`]; one that times
+/// out ends the session, so the socket's state after it does not matter.
+/// Dropping the pipe shuts the socket down;
 /// the thread ends when the brain closes its end (on Windows, a shutdown does
 /// not wake a read that is already blocked, so a brain that hangs with the
 /// socket open keeps one parked thread until it closes or exits).
@@ -226,11 +235,26 @@ impl WsTransport {
         let addr = loopback_addr(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
+        // Writes only: reads never time out (see Pipe), and the reader
+        // thread's clone only reads.
+        stream
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(|e| format!("cannot reach the brain: {e}"))?;
         let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
         let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
         ws.get_mut().block_until = None;
         Ok(WsTransport { ws, close_reason: None })
+    }
+
+    /// The longest one write may block from now on ([`WRITE_TIMEOUT`] after
+    /// `connect`). A zero duration is refused.
+    pub fn set_write_timeout(&mut self, timeout: Duration) -> Result<(), String> {
+        self.ws
+            .get_ref()
+            .tcp
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -540,6 +564,37 @@ mod tests {
         assert!(missed <= N / 20, "recv(ZERO) left {missed} of {N} sent messages behind");
         drop(t);
         brain.join().unwrap();
+    }
+
+    #[test]
+    fn ws_writes_time_out_on_a_brain_that_stopped_reading() {
+        // The brain hangs with its socket open: it never reads again.
+        let (hung_tx, hung_rx) = std::sync::mpsc::channel::<()>();
+        let (url, brain) = brain(move |ws| {
+            let _ = hung_rx.recv_timeout(Duration::from_secs(60));
+            drop(ws);
+        });
+        let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        assert_eq!(t.ws.get_ref().tcp.write_timeout().unwrap(), Some(WRITE_TIMEOUT));
+        assert_eq!(t.socket_read_timeout(), None, "reads still never time out");
+        t.set_write_timeout(Duration::from_millis(200)).unwrap();
+        // Writes go on until the socket buffers on both ends are full, then
+        // one fails. On a thread of its own: one that blocked for good fails
+        // this test instead of hanging it.
+        let (failed_tx, failed_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let failed = loop {
+                if let Err(e) = t.send_binary(vec![7u8; 256 * 1024]) {
+                    break e;
+                }
+            };
+            let _ = failed_tx.send(failed);
+            drop(t);
+        });
+        let failed = failed_rx.recv_timeout(Duration::from_secs(30));
+        hung_tx.send(()).unwrap();
+        brain.join().unwrap();
+        assert!(failed.is_ok(), "a write still blocked after 30 s");
     }
 
     #[test]

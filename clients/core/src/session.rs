@@ -24,7 +24,7 @@ use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -49,6 +49,11 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
+    /// After the user answers a confirmation in the app UI, their pointer
+    /// moving away from it is no takeover for this long (s). Their clicks,
+    /// keys and scrolls still are, and Esc twice still stops.
+    /// [`TAKEOVER_GRACE_S`] by default.
+    pub takeover_grace_s: f64,
 }
 
 impl ClientConfig {
@@ -62,6 +67,7 @@ impl ClientConfig {
             confirm_ui: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
+            takeover_grace_s: TAKEOVER_GRACE_S,
         }
     }
 }
@@ -106,6 +112,17 @@ pub type PointerSource = Box<dyn FnMut() -> Option<Point>>;
 /// waits (it sends `countdown_s` 60): a shorter countdown wins.
 pub const CONFIRM_WAIT_MAX_S: f64 = 60.0;
 
+/// How much sooner than the brain a confirmation ends here (s). The brain
+/// starts counting when it sends the question, a turn and the way here
+/// earlier; the user's answer goes back the same way. A yes given in time
+/// here is then one the brain still waits for.
+pub const CONFIRM_MARGIN_S: f64 = 1.0;
+
+/// How long after the user answers a question in the app UI their pointer
+/// moves are no takeover (s): their hand leaves the question's window while
+/// the agent already goes on.
+pub const TAKEOVER_GRACE_S: f64 = 1.5;
+
 /// The error a command gets when the brain sent it before it heard that the
 /// user took over: it never runs.
 pub const TOOK_OVER_ERROR: &str = "the user took over";
@@ -122,6 +139,9 @@ pub mod reasons {
     /// A yes while stopped counts as a no.
     pub const STOPPED: &str = "Freefall is stopped";
     pub const CLOSED: &str = "the session ended";
+    /// The user-input monitor is gone, so nothing sees Esc twice any more:
+    /// the stop stays until Freefall starts again, and Resume is refused.
+    pub const MONITOR_LOST: &str = crate::safety::MONITOR_LOST;
 }
 
 /// A `confirm.request` the app UI shows until the user answers or it closes.
@@ -132,7 +152,8 @@ pub struct PendingConfirm {
     /// What the brain wants to do: the line, its target, the keys held.
     pub summary: String,
     /// Seconds the user has to answer: the brain's countdown, at most
-    /// [`CONFIRM_WAIT_MAX_S`]. No answer in time is a no.
+    /// [`CONFIRM_WAIT_MAX_S`], less [`CONFIRM_MARGIN_S`] since the brain
+    /// started counting first. No answer in time is a no.
     pub countdown_s: f64,
 }
 
@@ -168,8 +189,53 @@ struct Pending {
     deadline: f64,
 }
 
-const KEEP_FRAMES: usize = 16;
+/// Frame mappings are kept this long (s, session clock). A line the user
+/// approves arrives with the frame the brain planned it on before it asked,
+/// up to [`CONFIRM_WAIT_MAX_S`] earlier, while idle frames go on.
+const KEEP_FRAMES_S: f64 = CONFIRM_WAIT_MAX_S + 30.0;
+/// The newest few mappings are kept however old they are.
+const KEEP_FRAMES_MIN: usize = 16;
+/// Never more mappings than this (each is six numbers): 90 s even at ten
+/// frames a second.
+const KEEP_FRAMES_MAX: usize = 1024;
 const KEEP_TABLES: usize = 8;
+
+/// A frame that went out: its seq, when it was captured (session clock) and
+/// how its pixels map to global points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SentFrame {
+    seq: u32,
+    at: f64,
+    mapping: Mapping,
+}
+
+/// Forget the mappings no line can need any more: past the newest
+/// [`KEEP_FRAMES_MIN`], those older than [`KEEP_FRAMES_S`] at `now`, and
+/// never more than [`KEEP_FRAMES_MAX`].
+fn evict_frames(frames: &mut VecDeque<SentFrame>, now: f64) {
+    while frames.len() > KEEP_FRAMES_MAX
+        || (frames.len() > KEEP_FRAMES_MIN && frames.front().is_some_and(|f| now - f.at > KEEP_FRAMES_S))
+    {
+        frames.pop_front();
+    }
+}
+
+/// The mapping a line planned on frame `seq` runs with. A line with
+/// coordinates needs that very frame. One without (press, type, hold,
+/// release) posts the same events whatever the frame, so when its frame is
+/// gone (one of the `sent` frames, dropped since) it runs with the newest.
+fn mapping_for(frames: &VecDeque<SentFrame>, sent: u32, seq: u32, coordinates: bool) -> Option<Mapping> {
+    let own = frames.iter().rev().find(|f| f.seq == seq).map(|f| f.mapping);
+    if own.is_some() || coordinates || !(1..=sent).contains(&seq) {
+        return own;
+    }
+    frames.back().map(|f| f.mapping)
+}
+
+/// The agent holds a mouse button (`Input::held` names): the pointer drags.
+fn holds_button(held: &[String]) -> bool {
+    held.iter().any(|k| plan::mouse_button(k).is_some())
+}
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -210,7 +276,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
-    frames: VecDeque<(u32, Mapping)>,
+    frames: VecDeque<SentFrame>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -255,6 +321,18 @@ pub struct Client<T: Transport> {
     /// A command batch finished (its results went out, nothing is queued)
     /// since the last `batch_finished`.
     batch_done: bool,
+    /// The user-input monitor said it can no longer see the user's input:
+    /// stopped for good, `resume_input` refuses.
+    monitor_lost: bool,
+    /// Until when (session clock) the user's pointer moves are no takeover:
+    /// they answered a question in the app UI and their hand leaves it.
+    grace_until: Option<f64>,
+    /// The newest monitor time ([`UserEvent::t`]) seen before that answer.
+    /// Moves the monitor timed up to the grace after it leave the question
+    /// too, however late they are polled (a long line ran meanwhile).
+    grace_after_t: Option<f64>,
+    /// The newest monitor time seen so far.
+    last_input_t: Option<f64>,
 }
 
 impl<T: Transport> Client<T> {
@@ -295,6 +373,10 @@ impl<T: Transport> Client<T> {
             pointer_source: None,
             closed: None,
             batch_done: false,
+            monitor_lost: false,
+            grace_until: None,
+            grace_after_t: None,
+            last_input_t: None,
         }
     }
 
@@ -313,6 +395,11 @@ impl<T: Transport> Client<T> {
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
+        // A connection that failed stays failed: a write that timed out must
+        // not block again for each message still to go out.
+        if let Some(why) = &self.closed {
+            return Err(why.clone());
+        }
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
         let sent = self.t.send_text(text);
@@ -430,6 +517,9 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        if let Some(why) = &self.closed {
+            return Err(why.clone()); // nobody would receive it
+        }
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -475,16 +565,15 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
-        self.frames.push_back((
+        self.frames.push_back(SentFrame {
             seq,
-            Mapping {
+            at: captured,
+            mapping: Mapping {
                 region: plan.region,
                 frame: size,
             },
-        ));
-        while self.frames.len() > KEEP_FRAMES {
-            self.frames.pop_front();
-        }
+        });
+        evict_frames(&mut self.frames, captured);
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
         }
@@ -591,7 +680,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::ConfirmRequest(r) => self.ask_user(r)?,
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                let (elements, frame) = match (self.binding(), self.frames.back().map(|f| f.mapping)) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
                         (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
@@ -719,12 +808,7 @@ impl<T: Transport> Client<T> {
             return self.open(target, mode);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self
-            .frames
-            .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
-            .ok_or("no_frame_mapping")?;
+        let mapping = mapping_for(&self.frames, self.seq, seq, line.point().is_some()).ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
         if mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
@@ -785,9 +869,12 @@ impl<T: Transport> Client<T> {
     }
 
     /// The OS user-input monitor, polled between brain messages and before
-    /// every command.
+    /// every command. A new monitor may keep a clock of its own: the times
+    /// seen from the last one are forgotten.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+        self.last_input_t = None;
+        self.grace_after_t = None;
     }
 
     /// Feed everything the user did since the last poll to the session.
@@ -837,7 +924,7 @@ impl<T: Transport> Client<T> {
         let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
-        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+        let m = self.frames.back().map(|f| f.mapping).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
         let (now, _) = privacy::element_table(&tree, target, m.frame);
         let same = |e: &AxElement| {
@@ -906,11 +993,31 @@ impl<T: Transport> Client<T> {
     /// took over or stopped, more of their input is no second takeover. Esc
     /// twice applies in every mode, always. Both let go of whatever the agent
     /// holds.
+    ///
+    /// The user's pointer on its way to a question is no takeover: while a
+    /// question waits for them and nothing runs, keys the agent holds for the
+    /// line it asks about stay down and only a held button (a drag) makes the
+    /// pointer a takeover. Right after an answer, their hand leaving the
+    /// question is none either: moves only, for `cfg.takeover_grace_s`.
+    ///
+    /// A monitor that reports itself lost ([`UserEventKind::MonitorLost`])
+    /// stops the session for good: nothing would see Esc twice any more.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        if e.kind == UserEventKind::MonitorLost {
+            return self.lose_monitor(e);
+        }
+        let leaving = e.kind == UserEventKind::MouseMove && self.leaving_question(e.t);
+        self.last_input_t = Some(self.last_input_t.map_or(e.t, |t| t.max(e.t)));
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let planning = self.planning && self.cfg.mode == Mode::Drive;
-        let acting = planning || !self.queue.is_empty() || !self.b.input.held().is_empty();
-        let busy = interrupts && !self.stopped && !self.takeover_pending && acting;
+        let held = self.b.input.held();
+        let acting = planning || !self.queue.is_empty() || !held.is_empty();
+        let pointer = matches!(
+            e.kind,
+            UserEventKind::MouseMove | UserEventKind::MouseDown | UserEventKind::MouseUp | UserEventKind::Scroll
+        );
+        let answering = pointer && !self.pending.is_empty() && self.queue.is_empty() && !holds_button(&held);
+        let busy = interrupts && !self.stopped && !self.takeover_pending && acting && !answering && !leaving;
         let d = self.arbiter.observe(e, busy);
         match d {
             Decision::Ignore => {}
@@ -918,6 +1025,46 @@ impl<T: Transport> Client<T> {
             Decision::KillAll => self.halt(NackScope::Escape, reasons::ESC_TWICE)?,
         }
         Ok(d)
+    }
+
+    /// Just after the user answered a question in the app UI: a pointer move
+    /// is their hand leaving it, polled in time or timed by the monitor
+    /// within the grace after the input seen before the answer.
+    fn leaving_question(&self, t: f64) -> bool {
+        self.grace_until.is_some_and(|until| self.now() < until)
+            || self
+                .grace_after_t
+                .is_some_and(|before| t <= before + self.cfg.takeover_grace_s)
+    }
+
+    /// The monitor can no longer see the user's input, so nothing would see
+    /// Esc twice: stop as it does, for good. The UI hears why once, also when
+    /// it was stopped already, since Resume no longer lifts the stop. A
+    /// monitor reports it on every poll while it lasts: once told and
+    /// stopped, that is no news (Ignore), and lines go on failing as stopped.
+    fn lose_monitor(&mut self, e: UserEvent) -> Result<Decision, String> {
+        self.arbiter.observe(e, false);
+        let first = !std::mem::replace(&mut self.monitor_lost, true);
+        if !first && self.stopped {
+            return Ok(Decision::Ignore);
+        }
+        if first {
+            self.log
+                .push("input monitor lost: stopped until Freefall starts again".into());
+            if self.stopped {
+                self.events.push(AppEvent::Stopped {
+                    reason: reasons::MONITOR_LOST.into(),
+                });
+            }
+        }
+        self.halt(NackScope::Escape, reasons::MONITOR_LOST)?;
+        Ok(Decision::KillAll)
+    }
+
+    /// The user-input monitor said it can no longer see the user's input:
+    /// stopped for good ([`Client::resume_input`] refuses).
+    pub fn input_monitor_lost(&self) -> bool {
+        self.monitor_lost
     }
 
     /// Stop what is in flight: let go of held input, fail the queued commands,
@@ -981,12 +1128,23 @@ impl<T: Transport> Client<T> {
 
     /// Lift the stop after Esc twice or Stop, and start the kill switch over.
     /// Only the user's own action in the app calls this, never anything the
-    /// brain sends (as on macOS).
-    pub fn resume_input(&mut self) {
+    /// brain sends (as on macOS). Returns whether the session may act again:
+    /// false while the user-input monitor is lost, since nothing would see
+    /// Esc twice. The stop stays then, and the UI hears why again
+    /// ([`AppEvent::Stopped`] with [`reasons::MONITOR_LOST`]).
+    pub fn resume_input(&mut self) -> bool {
+        if self.monitor_lost {
+            self.log.push("resume refused: the input monitor is lost".into());
+            self.events.push(AppEvent::Stopped {
+                reason: reasons::MONITOR_LOST.into(),
+            });
+            return false;
+        }
         self.arbiter.kill.reset();
         if std::mem::replace(&mut self.stopped, false) {
             self.events.push(AppEvent::Resumed);
         }
+        true
     }
 
     /// The user turned Drive consent on or off in the app. From now on drive
@@ -1007,8 +1165,12 @@ impl<T: Transport> Client<T> {
 
     /// The user's answer from the app UI. Ok(false): no such confirmation
     /// waits (unknown, answered, or out of time, which is a no). While stopped,
-    /// or after a takeover, a yes counts as a no.
+    /// or after a takeover, a yes counts as a no. Whatever the answer, the
+    /// user's pointer then leaves the question: its moves are no takeover for
+    /// `cfg.takeover_grace_s`.
     pub fn answer_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
+        self.grace_until = Some(self.now() + self.cfg.takeover_grace_s);
+        self.grace_after_t = self.last_input_t;
         let Some(i) = self.pending.iter().position(|p| p.confirm.confirm_id == confirm_id) else {
             return Ok(false);
         };
@@ -1056,7 +1218,9 @@ impl<T: Transport> Client<T> {
 
     /// A `confirm.request`. Without a UI the policy answers at once (deny by
     /// default). With one it waits for the user: the brain's countdown, never
-    /// over a minute. While stopped or after a takeover it is a no at once.
+    /// over a minute, ending [`CONFIRM_MARGIN_S`] before the brain's. While
+    /// stopped or after a takeover it is a no at once, and in Drive also while
+    /// the agent holds a mouse button (a drag), which is let go first.
     fn ask_user(&mut self, r: &ConfirmRequest) -> Result<(), String> {
         let held_back = self.stopped || self.takeover_pending;
         if !self.cfg.confirm_ui || held_back {
@@ -1073,13 +1237,33 @@ impl<T: Transport> Client<T> {
         if self.pending.iter().any(|p| p.confirm.confirm_id == r.confirm_id) {
             return Ok(()); // asked again: the first question stands
         }
+        if self.cfg.mode == Mode::Drive && holds_button(&self.b.input.held()) {
+            // Mid-drag, the user's pointer on its way to the question would
+            // move what the agent drags. Let go as a stop does (where the
+            // button went down) and say no at once: the line asked about can
+            // no longer run as summarized.
+            let released = self.release_input();
+            self.log.push(format!(
+                "confirm false: asked mid-drag, released {released:?}: {}",
+                r.summary
+            ));
+            return self.send(
+                ev::CONFIRM_REPLY,
+                &ConfirmReply {
+                    confirm_id: r.confirm_id.clone(),
+                    approved: false,
+                },
+            );
+        }
         // No usable countdown (NaN) waits the longest; one already over is a
-        // no. Not a plain clamp, which would keep a NaN.
-        let wait = if r.countdown_s.is_nan() {
+        // no. Not a plain clamp, which would keep a NaN. The brain started
+        // counting first: this wait ends CONFIRM_MARGIN_S before its own.
+        let brain_wait = if r.countdown_s.is_nan() {
             CONFIRM_WAIT_MAX_S
         } else {
             r.countdown_s.clamp(0.0, CONFIRM_WAIT_MAX_S)
         };
+        let wait = (brain_wait - CONFIRM_MARGIN_S).max(0.0);
         let confirm = PendingConfirm {
             confirm_id: r.confirm_id.clone(),
             cmd_id: r.cmd_id.clone(),
@@ -1181,5 +1365,77 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    fn mapping(w: u32) -> Mapping {
+        Mapping {
+            region: [0.0, 0.0, w as f64, 10.0],
+            frame: [w, 10],
+        }
+    }
+
+    /// Frames 1..=n, one a second, frame `seq` mapping a region `seq` wide.
+    fn frames(n: u32) -> VecDeque<SentFrame> {
+        (1..=n)
+            .map(|seq| SentFrame {
+                seq,
+                at: seq as f64,
+                mapping: mapping(seq),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn frame_mappings_are_kept_for_as_long_as_a_question_can_wait() {
+        // One frame a second for two minutes: the last 90 s stay.
+        let mut f = VecDeque::new();
+        for sent in frames(120) {
+            f.push_back(sent);
+            evict_frames(&mut f, sent.at);
+        }
+        assert_eq!(f.front().map(|s| s.seq), Some(30), "90 s back from 120 s");
+        assert_eq!(f.len(), 91);
+        // Old ones go only past the newest 16, however old those are.
+        let mut f = frames(20);
+        evict_frames(&mut f, 10_000.0);
+        assert_eq!(
+            f.iter().map(|s| s.seq).collect::<Vec<_>>(),
+            (5..=20).collect::<Vec<_>>()
+        );
+        // Never more than the cap, even when they are all recent.
+        let mut f: VecDeque<SentFrame> = (1..=2000)
+            .map(|seq| SentFrame {
+                seq,
+                at: 50.0,
+                mapping: mapping(1),
+            })
+            .collect();
+        evict_frames(&mut f, 50.0);
+        assert_eq!(f.len(), KEEP_FRAMES_MAX);
+        assert_eq!(f.front().map(|s| s.seq), Some(2001 - KEEP_FRAMES_MAX as u32));
+    }
+
+    #[test]
+    fn a_line_without_coordinates_runs_on_the_newest_frame_once_its_own_is_gone() {
+        // Frames 1 to 4 went out; only 3 and 4 are still kept.
+        let kept: VecDeque<SentFrame> = frames(4).into_iter().skip(2).collect();
+        assert_eq!(mapping_for(&kept, 4, 3, true), Some(mapping(3)), "its own frame");
+        assert_eq!(mapping_for(&kept, 4, 3, false), Some(mapping(3)));
+        assert_eq!(mapping_for(&kept, 4, 1, true), None, "coordinates need their frame");
+        assert_eq!(mapping_for(&kept, 4, 1, false), Some(mapping(4)), "keys: the newest");
+        // A frame that never went out is no frame at all.
+        assert_eq!(mapping_for(&kept, 4, 0, false), None);
+        assert_eq!(mapping_for(&kept, 4, 5, false), None);
+        assert_eq!(mapping_for(&VecDeque::new(), 4, 1, false), None, "nothing kept");
+    }
+
+    #[test]
+    fn only_a_held_mouse_button_is_a_drag() {
+        let held = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(!holds_button(&held(&[])));
+        assert!(!holds_button(&held(&["shift", "control"])));
+        assert!(holds_button(&held(&["shift", "mouse_left"])));
+        assert!(holds_button(&held(&["mouse_right"])));
+        assert!(holds_button(&held(&["mouse_middle"])));
     }
 }

@@ -8,6 +8,10 @@ use crate::protocol::Mode;
 /// input from the user's. Same value as the Python core and the Swift client.
 pub const EVENT_TAG: i64 = 0x05C7_D1FE;
 
+/// Why everything stopped when the user-input monitor is gone (its hooks or
+/// its connection): nothing sees Esc twice any more.
+pub const MONITOR_LOST: &str = "Freefall can no longer see Esc twice: quit and start it again";
+
 #[derive(Debug, Clone, Default)]
 pub struct KillSwitch {
     window_s: f64,
@@ -55,12 +59,19 @@ impl KillSwitch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEventKind {
-    KeyDown { escape: bool },
+    KeyDown {
+        escape: bool,
+    },
     KeyUp,
     MouseDown,
     MouseUp,
     MouseMove,
     Scroll,
+    /// Not the user's input: the monitor itself can no longer see it (its
+    /// hooks or its connection are gone), so nothing sees Esc twice. Every
+    /// poll reports it again while it lasts. Everything stops, for good: a
+    /// session refuses to resume after it.
+    MonitorLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +80,18 @@ pub struct UserEvent {
     /// The tag the OS reports for the event (`EVENT_TAG` for agent input).
     pub tag: i64,
     pub t: f64,
+}
+
+impl UserEvent {
+    /// What a monitor that lost its hooks or its connection reports at `t`
+    /// (its own clock), on every poll from then on.
+    pub fn monitor_lost(t: f64) -> UserEvent {
+        UserEvent {
+            kind: UserEventKind::MonitorLost,
+            tag: 0,
+            t,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +117,11 @@ impl InputArbiter {
         }
     }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
+        if e.kind == UserEventKind::MonitorLost {
+            // Whatever its tag: nothing sees Esc twice any more.
+            self.kill.trigger(MONITOR_LOST);
+            return Decision::KillAll;
+        }
         if e.tag == EVENT_TAG {
             return Decision::Ignore;
         }
@@ -121,7 +149,7 @@ impl InputArbiter {
                     Decision::Ignore
                 }
             }
-            UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
+            UserEventKind::KeyUp | UserEventKind::MouseUp | UserEventKind::MonitorLost => Decision::Ignore,
         }
     }
 }
@@ -220,6 +248,25 @@ mod tests {
         assert_eq!(a.observe(mv(1.0), true), Decision::Ignore);
         assert_eq!(a.observe(mv(1.1), true), Decision::Ignore);
         assert_eq!(a.observe(mv(1.2), true), Decision::Interrupt);
+    }
+
+    #[test]
+    fn a_lost_monitor_kills_whatever_its_tag_and_whether_the_agent_is_busy() {
+        for (tag, busy) in [(0, false), (0, true), (EVENT_TAG, false)] {
+            let mut a = InputArbiter::new();
+            let lost = UserEvent {
+                tag,
+                ..UserEvent::monitor_lost(3.0)
+            };
+            assert_eq!(a.observe(lost, busy), Decision::KillAll, "tag {tag} busy {busy}");
+            assert_eq!(a.kill.reason(), Some(MONITOR_LOST));
+        }
+        // Esc twice already stopped: its reason stays the first one.
+        let mut a = InputArbiter::new();
+        a.observe(key(true, 0.0), false);
+        a.observe(key(true, 0.2), false);
+        assert_eq!(a.observe(UserEvent::monitor_lost(1.0), false), Decision::KillAll);
+        assert_eq!(a.kill.reason(), Some("Esc pressed twice"));
     }
 
     #[test]
