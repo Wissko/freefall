@@ -1,24 +1,40 @@
-//! The app's own windows, plain Win32 on the calling thread: the Drive
-//! consent window, the status window (Stop, Resume, Quit), the "Drive on"
-//! pill and one small window per confirmation the brain asks for.
+//! The app's own windows, plain Win32 on the calling thread: the consent
+//! window (the Drive consent, or any yes or no question the user must
+//! answer themselves), the status window (Stop, Resume, Quit), the "Drive
+//! on" pill and one small window per confirmation the brain asks for.
 //!
 //! The agent drives the real mouse and keyboard, so it must never answer
 //! one of these windows itself:
 //! - every window is left out of capture (WDA_EXCLUDEFROMCAPTURE), so the
-//!   agent never sees one in a frame;
-//! - every button click goes through [`accept_click`]: the agent's own
-//!   SendInput records carry EVENT_TAG in dwExtraInfo, and a click in a
-//!   window's first half second may be aimed at what was there before;
+//!   agent never sees one in a frame, unless the user chose to show them
+//!   to screen sharing ([`show_windows_in_capture`]);
+//! - a button answers only a real click: a press and a release of the
+//!   mouse on it that come from a device through this thread's input queue
+//!   (GetCurrentInputMessageSource names one, see [`from_a_device`]), that
+//!   are not the agent's own SendInput (its records carry EVENT_TAG in
+//!   dwExtraInfo, see [`accept_click`]), and that do not land in the
+//!   window's first half second, which may be aimed at what was there
+//!   before;
+//! - a window takes a button's BN_CLICKED only while that button's own
+//!   click delivers it ([`CLICK_IN_FLIGHT`]). A WM_COMMAND posted or sent
+//!   by another program, BM_CLICK (UI Automation's Invoke), a mouse message
+//!   posted or sent to a button, and every key do nothing;
 //! - buttons never take the keyboard focus and no dialog manager runs, so
-//!   neither Enter nor Space answers anything: only a click does;
+//!   neither Enter nor Space answers anything;
 //! - [`PROMPT_OPEN`] is true while the consent window or a confirmation is
 //!   on screen, and the input backend posts nothing meanwhile.
+//!
+//! The limit left: another program running as the user can inject real
+//! input with SendInput, without Freefall's tag. Freefall cannot tell it
+//! apart from the input a remote-control tool such as AnyDesk injects,
+//! whose clicks must count as the user's, so it counts too. It moves the
+//! real pointer, in plain view.
 //!
 //! Closing a window is always the safe answer: Cancel, Deny or Quit.
 //! Window procedures only queue what happened ([`Event`]); the loop that
 //! owns the windows handles it, so no handler ever runs inside another.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -31,37 +47,42 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, CreateFontW, CreateRoundRectRgn,
-    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FF_SWISS,
-    FW_BOLD, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, HBRUSH, HFONT, InvalidateRect, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, TRANSPARENT,
+    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
+    DT_END_ELLIPSIS, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW,
+    EndPaint, FF_SWISS, FW_BOLD, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, HBRUSH, HFONT, InvalidateRect,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_UNAVAILABLE, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, BM_SETSTATE, BN_CLICKED, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GetClassInfoW, GetClientRect, GetDlgCtrlID, GetMessageExtraInfo,
-    GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, InSendMessage, IsIconic, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_RESTORE,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
-    WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETFONT,
-    WNDCLASSW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GetClassInfoW, GetClientRect, GetDlgCtrlID, GetForegroundWindow,
+    GetMessageExtraInfo, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, HMENU, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, InSendMessage, IsIconic,
+    IsWindow, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MB_ICONERROR, MB_ICONEXCLAMATION, MB_OK,
+    MB_SETFOREGROUND, MSG, MessageBoxW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WNDCLASSW,
+    WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::hooks::{self, Pumped};
 
-/// The consent window's words. [`default_consent_text`] is the Drive one.
+/// The consent window's words: its title (caption and heading), its body
+/// and its two buttons, yes then no. [`default_consent_text`] is the Drive
+/// one; [`ask_drive_consent`] asks any other question with its own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentText {
     pub title: String,
@@ -75,9 +96,11 @@ pub struct ConsentText {
 pub enum UiUpdate {
     /// The brain's label (Thinking, Working, Waiting for you...).
     Label(String),
-    /// The status line, shown as given.
+    /// The status line, shown as given but for control and invisible
+    /// format characters.
     Status(String),
-    /// Who receives the screen, shown as given.
+    /// Who receives the screen, shown as given but for control and
+    /// invisible format characters.
     Recipients(String),
     /// A risky step waits for the user's OK (the brain's confirm.request).
     Confirm {
@@ -154,12 +177,13 @@ pub fn default_consent_text() -> ConsentText {
     ConsentText {
         title: "Allow Freefall to drive this PC?".into(),
         body: [
-            "Drive mode lets an AI agent connected to Freefall (for example Claude, through Freefall's MCP tools) \
-             use your real mouse and keyboard on your main screen.",
-            "While Freefall runs, screenshots of your main screen are sent to that agent.",
+            "Drive mode lets an AI agent that uses Freefall's MCP tools (Claude, Codex, Bionic or any other, with \
+             any model) use your real mouse and keyboard on your main screen.",
+            "While Freefall runs, screenshots of your main screen are sent to that agent and to the model provider \
+             it uses.",
             "- Press Esc twice at any time to stop everything.",
             "- Move the mouse or press a key while it acts to take over.",
-            "- Risky steps wait for your OK in a small Freefall window.",
+            "- Risky steps wait for your OK in a small Freefall window at the top of the screen.",
             "- Windows running as administrator are out of its reach, and Esc may not reach Freefall while one of \
              them is in front.",
             "Your consent lasts until you quit Freefall.",
@@ -185,23 +209,42 @@ pub fn error_box(title: &str, text: &str) {
     }
 }
 
-/// Asks the user, in a window of its own on top of everything, whether the
-/// agent may drive this PC. Blocks the calling thread until they answer;
-/// true only for a click on Allow that [`accept_click`] accepts. Closing
-/// the window or pressing Esc is Cancel, and so is a window that cannot
-/// show (the user hears why).
+/// Asks the user a yes or no question in a window of its own, on top of
+/// everything, and blocks the calling thread until they answer: whether
+/// the agent may drive this PC ([`default_consent_text`]), or any other
+/// question only the user may answer, such as who may receive the screen.
+/// This is the protected way to ask the user anything: only their real
+/// click on a button answers (see the module notes), where a MessageBoxW
+/// also takes a WM_COMMAND that any program can post to it.
+///
+/// The title, the body and both button labels all come from `text`. Line
+/// breaks in the body are kept; control and invisible format characters
+/// are dropped everywhere; a body too long for the screen loses its
+/// middle, marked, never its end. True only for a click on the first
+/// button (`text.allow`) that [`accept_click`] accepts. The second button,
+/// the window's X, Esc, and a window that cannot show (the user hears why)
+/// are no. The window that was in front before goes back in front.
+///
+/// Call it on a thread that shows no other Freefall window: before
+/// [`run_status_ui`], or on another thread while it runs.
 pub fn ask_drive_consent(text: &ConsentText) -> bool {
     let _dpi = ThreadDpi::per_monitor();
+    let text = shown_consent(text);
+    let before = others_front_window();
     // Up before the window can show, down once it is gone (dropped last).
     let _prompt = PromptGuard::open();
-    let mut consent = match ConsentWindow::open(text) {
+    let mut consent = match ConsentWindow::open(&text) {
         Ok(consent) => consent,
         Err(e) => {
-            error_box("Freefall", &format!("Freefall cannot ask for Drive consent: {e}"));
+            error_box("Freefall", &format!("Freefall cannot ask \"{}\": {e}", text.title));
             return false;
         }
     };
     let allowed = consent.answer();
+    // Back in front before this window closes, so that Windows does not
+    // hand the focus to another Freefall window: the agent's keys are
+    // refused while one of them is in front.
+    back_in_front(before);
     drop(consent);
     EVENTS.with(|q| q.borrow_mut().clear());
     allowed
@@ -301,12 +344,28 @@ const PILL_LABEL_MAX: usize = 48;
 const LABEL_MAX: usize = 80;
 const SUMMARY_MAX: usize = 600;
 const SUMMARY_LINES: i32 = 8;
+/// The characters a cut text always keeps at its end: the brain ends a
+/// summary with its target and the keys held, and a question ends with
+/// what its buttons do.
+const KEEP_TAIL: usize = 120;
+/// The longest consent title, button label and body, in characters.
+const TITLE_MAX: usize = 120;
+const BUTTON_LABEL_MAX: usize = 24;
+const CONSENT_BODY_MAX: usize = 2000;
+/// What marks the characters a cut left out.
+const CUT_MARK: &str = "...";
 const PILL_ALPHA: u8 = 230;
 
 // Widths in device-independent pixels (1/96 inch).
 const CONSENT_WIDTH: i32 = 480;
 const STATUS_WIDTH: i32 = 440;
 const CONFIRM_WIDTH: i32 = 360;
+/// The pill's distance from the top of the work area, and its padding
+/// around its line of text.
+const PILL_TOP: i32 = 6;
+const PILL_PADDING: i32 = 12;
+/// Between the pill and the first confirmation, and between two.
+const CONFIRM_GAP: i32 = 8;
 
 const ID_ALLOW: u16 = 1;
 /// Cancel in the consent window, Deny in a confirmation.
@@ -319,12 +378,19 @@ const DRIVE_ON: &str = "Drive is on. Press Esc twice to stop.";
 const DRIVE_STOPPED: &str = "Drive is stopped. Click Resume to let the agent act again.";
 const DRIVE_FAILED: &str = "Freefall stopped because of an error.";
 const STOPPED_HERE: &str = "Stopped from the Freefall window";
-const NOT_HIDDEN: &str = "Freefall's windows are not hidden from capture";
+const NOT_HIDDEN: &str = "Freefall's windows are not hidden from capture: the agent may see them";
 const WANTS_TO: &str = "Freefall wants to:";
 
 /// The STATIC style that shows '&' as itself, not as an underline
 /// (Win32_UI_Controls is not enabled for this one bit).
 const SS_NOPREFIX: u32 = 0x80;
+/// The STATIC style that wraps as a multiline edit control does, a word
+/// too long for a line included (DT_EDITCONTROL).
+const SS_EDITCONTROL: u32 = 0x2000;
+
+/// How the summary and the consent text wrap, measured and drawn alike:
+/// between words, and inside a word too long for a line.
+const WRAPPED: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0);
 
 /// The pill's window extra bytes: its font and whether Drive is stopped,
 /// read when it paints (it takes no input, so it holds nothing else).
@@ -340,9 +406,42 @@ const PILL_ON: COLORREF = rgb(32, 33, 36);
 const PILL_OFF: COLORREF = rgb(168, 28, 28);
 const PILL_INK: COLORREF = rgb(255, 255, 255);
 
-/// Set once Windows refused to leave one of these windows out of capture
-/// (before Windows 10 2004): the status line says so.
+/// Set once one of these windows shows in captures: Windows refused to
+/// leave it out (before Windows 10 2004), or the user chose to show them.
+/// The status line says so.
 static CAPTURE_EXPOSED: AtomicBool = AtomicBool::new(false);
+
+/// Set by [`show_windows_in_capture`].
+static SHOWN_IN_CAPTURE: AtomicBool = AtomicBool::new(false);
+
+/// The environment variable that shows Freefall's windows in captures, as
+/// [`show_windows_in_capture`] does, when it is 1, true, yes or on.
+pub const SHOW_IN_CAPTURE_ENV: &str = "FREEFALL_SHOW_WINDOWS_IN_CAPTURE";
+
+/// Shows Freefall's windows to every screen capture from the next window
+/// that opens (`true`), or leaves them out (`false`, the default).
+///
+/// Left out, no agent ever sees one in a frame, but neither does AnyDesk,
+/// TeamViewer, or Teams and Zoom screen sharing: whoever watches from there
+/// sees no consent, no pill and no confirmation, and a confirmation they
+/// cannot see times out as a no. Shown, the agent's frames hold them too,
+/// and the status line says so. The agent still cannot answer them: its
+/// own input is refused on them, and nothing is posted while a question is
+/// open.
+pub fn show_windows_in_capture(show: bool) {
+    SHOWN_IN_CAPTURE.store(show, Ordering::SeqCst);
+}
+
+/// Whether the windows that open now show in captures: the app said so,
+/// or [`SHOW_IN_CAPTURE_ENV`] is on.
+fn shown_in_capture() -> bool {
+    SHOWN_IN_CAPTURE.load(Ordering::SeqCst) || switch_on(std::env::var(SHOW_IN_CAPTURE_ENV).ok().as_deref())
+}
+
+/// An on or off setting: on for 1, true, yes or on, in any case.
+fn switch_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
 
 /// How many questions are on screen or on their way there; PROMPT_OPEN
 /// follows it under the lock.
@@ -372,11 +471,42 @@ impl Drop for PromptGuard {
     }
 }
 
+/// Unicode format characters that change how text reads without showing
+/// themselves: zero-width spaces and joiners, direction marks, bidi
+/// embeddings, overrides and isolates, the word joiner and invisible
+/// operators, the byte order mark, annotation marks and tags. In a summary
+/// they could make the user read something other than what is approved.
+fn invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// `text` without control characters (but its line breaks, CR LF as one)
+/// and without invisible format characters.
+fn visible(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter(|&c| c == '\n' || !(c.is_control() || invisible_format(c)))
+        .collect()
+}
+
 /// Text on one line (line breaks and runs of spaces become one space),
-/// without control characters, cut to `max` characters.
+/// without control or invisible format characters, cut to `max` characters.
 fn one_line(text: &str, max: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    cut(&flat.chars().filter(|c| !c.is_control()).collect::<String>(), max)
+    let kept: String = text
+        .chars()
+        .filter(|&c| c.is_whitespace() || !(c.is_control() || invisible_format(c)))
+        .collect();
+    cut(&kept.split_whitespace().collect::<Vec<_>>().join(" "), max)
 }
 
 /// `text` cut to `max` characters, "..." marking the cut.
@@ -388,17 +518,65 @@ fn cut(text: &str, max: usize) -> String {
     format!("{}...", kept.trim_end())
 }
 
-/// A confirmation's summary as shown: its line breaks kept, other control
-/// characters dropped, cut to SUMMARY_MAX characters.
+/// `text` when `fits` takes it. Else as many of its characters as fit
+/// around a visible "...": its last `tail` characters first (the brain ends
+/// a summary with its target and the keys held), then as much of its start
+/// as fits. A cut is never silent and never takes the end first. `fits`
+/// measures a candidate, so the same cut works for a count of characters
+/// and for lines on screen.
+fn fit_middle(text: &str, tail: usize, mut fits: impl FnMut(&str) -> bool) -> String {
+    if fits(text) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let kept = |count: usize| {
+        let at_end = count.min(tail);
+        let start: String = chars[..count - at_end].iter().collect();
+        let end: String = chars[chars.len() - at_end..].iter().collect();
+        match (start.trim_end(), end.trim_start()) {
+            ("", "") => CUT_MARK.to_string(),
+            ("", end) => format!("{CUT_MARK} {end}"),
+            (start, "") => format!("{start} {CUT_MARK}"),
+            (start, end) => format!("{start} {CUT_MARK} {end}"),
+        }
+    };
+    // The most characters that still fit: kept(low) fits (none kept is the
+    // mark alone), kept(high) does not, or is the whole text.
+    let (mut low, mut high) = (0, chars.len());
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if fits(&kept(middle)) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    kept(low)
+}
+
+/// A confirmation's summary as shown: its line breaks kept, control and
+/// invisible format characters dropped, at most SUMMARY_MAX characters (a
+/// longer one loses its middle, never its end).
 fn summary_text(summary: &str) -> String {
-    let kept: String = summary
-        .replace("\r\n", "\n")
-        .chars()
-        .filter(|&c| c == '\n' || !c.is_control())
-        .collect();
-    match kept.trim() {
+    match visible(summary).trim() {
         "" => "(no description)".to_string(),
-        text => cut(text, SUMMARY_MAX),
+        text => fit_middle(text, KEEP_TAIL, |s| s.chars().count() <= SUMMARY_MAX),
+    }
+}
+
+/// The consent window's words as shown: the title and the labels on one
+/// line, the body with its line breaks, none with control or invisible
+/// format characters, each at most its length (the body loses its middle,
+/// never its end). An empty title or label gets a plain one.
+fn shown_consent(text: &ConsentText) -> ConsentText {
+    let or = |shown: String, plain: &str| if shown.is_empty() { plain.to_string() } else { shown };
+    ConsentText {
+        title: or(one_line(&text.title, TITLE_MAX), "Freefall"),
+        body: fit_middle(visible(&text.body).trim(), KEEP_TAIL, |s| {
+            s.chars().count() <= CONSENT_BODY_MAX
+        }),
+        allow: or(one_line(&text.allow, BUTTON_LABEL_MAX), "Allow"),
+        cancel: or(one_line(&text.cancel, BUTTON_LABEL_MAX), "Cancel"),
     }
 }
 
@@ -411,10 +589,22 @@ fn countdown_ms(countdown_s: f64) -> u64 {
     (countdown_s.min(MAX_COUNTDOWN_S) * 1000.0) as u64
 }
 
-/// The lowest slot no open confirmation uses (slot 0 is at the bottom).
-/// Open windows keep their place: nothing moves under the user's pointer.
+/// The lowest slot no open confirmation uses (slot 0 is just below the
+/// pill). Open windows keep their place: nothing moves under the user's
+/// pointer.
 fn free_slot(used: &[usize]) -> usize {
     (0..=used.len()).find(|slot| !used.contains(slot)).unwrap_or(used.len())
+}
+
+/// Where the confirmation in `slot` opens: centred across the work area,
+/// its top at `first` (just below the pill) and a `step` lower per slot,
+/// kept inside the work area.
+fn confirm_origin(work: RECT, size: (i32, i32), first: i32, step: i32, slot: usize) -> (i32, i32) {
+    let (width, height) = size;
+    let x = (work.left + (work.right - work.left - width) / 2).max(work.left);
+    let down = step.saturating_mul(i32::try_from(slot).unwrap_or(i32::MAX));
+    let y = first.saturating_add(down).min(work.bottom - height).max(work.top);
+    (x, y)
 }
 
 /// `dips` device-independent pixels (1/96 inch) at `dpi`, rounded.
@@ -441,9 +631,10 @@ fn label_line(label: &str) -> String {
     }
 }
 
-/// The status line, with a note when Windows refused to leave a Freefall
-/// window out of capture.
+/// The status line, without control or invisible format characters, with
+/// a note when Freefall's windows show in captures.
 fn status_line(status: &str, hidden: bool) -> String {
+    let status = visible(status);
     match (hidden, status.trim()) {
         (true, status) => status.to_string(),
         (false, "") => NOT_HIDDEN.to_string(),
@@ -486,6 +677,9 @@ enum Event {
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static STATUS: RefCell<Option<StatusUi>> = const { RefCell::new(None) };
+    /// The quiet button whose click [`notify_click`] delivers right now:
+    /// the only BN_CLICKED a window here takes.
+    static CLICK_IN_FLIGHT: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 
 fn push(event: Event) {
@@ -589,6 +783,31 @@ fn primary() -> (RECT, RECT) {
     }
 }
 
+/// The window in front, unless it is one of Freefall's own or there is
+/// none.
+fn others_front_window() -> Option<HWND> {
+    let mut owner = 0u32;
+    // SAFETY: plain queries about the window in front; owner outlives the call.
+    let front = unsafe {
+        let front = GetForegroundWindow();
+        GetWindowThreadProcessId(front, Some(&raw mut owner));
+        front
+    };
+    (!front.is_invalid() && owner != 0 && owner != std::process::id()).then_some(front)
+}
+
+/// Puts `window` back in front, if it still exists (Windows may refuse).
+fn back_in_front(window: Option<HWND>) {
+    if let Some(window) = window {
+        // SAFETY: plain calls on a top-level window, checked first.
+        unsafe {
+            if IsWindow(Some(window)).as_bool() {
+                let _ = SetForegroundWindow(window);
+            }
+        }
+    }
+}
+
 /// Segoe UI 9 pt, normal and bold, made for one DPI.
 struct Fonts {
     dpi: u32,
@@ -679,10 +898,18 @@ fn line_height(font: HFONT) -> i32 {
     measure(font, "Ag", 0, DT_SINGLELINE).1.max(1)
 }
 
-/// Leaves the window out of every capture, the agent's frames included.
+/// The pill's height in pixels at `dpi`: one line of its bold font and its
+/// padding. The confirmations open just below it.
+fn pill_height(bold: HFONT, dpi: u32) -> i32 {
+    line_height(bold) + scale(PILL_PADDING, dpi)
+}
+
+/// Leaves the window out of every capture, the agent's frames included,
+/// unless the user chose to show Freefall's windows
+/// ([`show_windows_in_capture`]). The status line says when one shows.
 fn hide_from_capture(hwnd: HWND) {
     // SAFETY: our own top-level window.
-    if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
+    if shown_in_capture() || unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
         CAPTURE_EXPOSED.store(true, Ordering::SeqCst);
     }
 }
@@ -758,7 +985,8 @@ fn window_size(hwnd: HWND) -> (i32, i32) {
 const QUIET_BUTTON: PCWSTR = w!("FreefallQuietButton");
 
 static CLASSES: OnceLock<Result<(), String>> = OnceLock::new();
-/// The BUTTON class's own procedure: quiet buttons pass it all but the mouse.
+/// The BUTTON class's own procedure: quiet buttons pass it all but the
+/// left button and the keys.
 static BUTTON_PROC: OnceLock<WNDPROC> = OnceLock::new();
 
 fn register_classes() -> Result<(), String> {
@@ -810,17 +1038,21 @@ fn register() -> Result<(), String> {
 /// What every window here does with a click, its X and a DPI change.
 fn common(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match msg {
-        // A button's BN_CLICKED: lparam is the button (a menu has none).
-        WM_COMMAND if hiword(wparam.0) == BN_CLICKED as u16 && lparam.0 != 0 => {
-            // The input that clicked it: read now, before the next GetMessageW.
-            // SAFETY: a plain query about this thread's last input message.
-            let extra = unsafe { GetMessageExtraInfo() }.0 as usize;
-            push(Event::Click {
-                window: hwnd,
-                id: loword(wparam.0),
-                extra,
-                at: Instant::now(),
-            });
+        // Only a quiet button's BN_CLICKED while its own click delivers it
+        // (lparam is the button). Any other WM_COMMAND, posted or sent by
+        // another program, does nothing.
+        WM_COMMAND => {
+            if hiword(wparam.0) == BN_CLICKED as u16 && own_click(hwnd, HWND(lparam.0 as *mut _)) {
+                // The input that clicked it: read now, before the next GetMessageW.
+                // SAFETY: a plain query about this thread's last input message.
+                let extra = unsafe { GetMessageExtraInfo() }.0 as usize;
+                push(Event::Click {
+                    window: hwnd,
+                    id: loword(wparam.0),
+                    extra,
+                    at: Instant::now(),
+                });
+            }
             Some(LRESULT(0))
         }
         WM_CLOSE => {
@@ -849,6 +1081,21 @@ fn common(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
     }
 }
 
+/// Whether a BN_CLICKED from `button` is the click [`notify_click`]
+/// delivers right now, on this thread, to that button's own window.
+fn own_click(window: HWND, button: HWND) -> bool {
+    if !in_flight(CLICK_IN_FLIGHT.get(), button) {
+        return false;
+    }
+    // SAFETY: plain queries about the message being handled and our own button.
+    unsafe { !InSendMessage().as_bool() && GetParent(button).is_ok_and(|parent| parent == window) }
+}
+
+/// The click in flight is `button`'s, a real button.
+fn in_flight(delivering: Option<HWND>, button: HWND) -> bool {
+    !button.is_invalid() && delivering == Some(button)
+}
+
 extern "system" fn consent_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if let Some(result) = common(hwnd, msg, wparam, lparam) {
         return result;
@@ -865,6 +1112,11 @@ extern "system" fn consent_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
 extern "system" fn status_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if let Some(result) = common(hwnd, msg, wparam, lparam) {
         return result;
+    }
+    if msg == WM_MOUSEACTIVATE {
+        // Clicked (Stop, Resume), it stays inactive: the app the agent drives
+        // keeps the focus, so the agent's keys are not refused for it.
+        return LRESULT(MA_NOACTIVATE as isize);
     }
     // SAFETY: default handling for everything else.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -933,15 +1185,16 @@ fn paint_pill(hwnd: HWND) {
 /// The BUTTON class, mouse only. It never takes the keyboard focus: a
 /// focused button answers Space, and taking the focus would activate a
 /// confirmation window, pulling the focus off the app the agent drives.
-/// A press and a release on the button click it. BM_CLICK, which UI
-/// Automation's Invoke and other programs send, does nothing, and neither
-/// does a mouse message sent from another thread: only a click counts.
+/// A press and a release on the button click it when both are real input
+/// ([`real_mouse_input`]). Every key does nothing, and so do BM_CLICK
+/// (which UI Automation's Invoke and other programs send) and a mouse
+/// message posted to the button or sent from another thread.
 extern "system" fn quiet_button_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: messages to our own button, on its thread.
     unsafe {
         match msg {
-            BM_CLICK => LRESULT(0),
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if InSendMessage().as_bool() => LRESULT(0),
+            BM_CLICK | WM_KEYFIRST..=WM_KEYLAST => LRESULT(0),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if !real_mouse_input() => LRESULT(0),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 SetCapture(hwnd);
                 pushed(hwnd, true);
@@ -951,12 +1204,14 @@ extern "system" fn quiet_button_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 pushed(hwnd, on_button(hwnd, lparam));
                 LRESULT(0)
             }
-            WM_LBUTTONUP if GetCapture() == hwnd => {
-                let clicked = on_button(hwnd, lparam);
-                // WM_CAPTURECHANGED lets the button up.
-                let _ = ReleaseCapture();
-                if clicked {
-                    notify_click(hwnd);
+            WM_LBUTTONUP => {
+                if GetCapture() == hwnd {
+                    let clicked = on_button(hwnd, lparam);
+                    // WM_CAPTURECHANGED lets the button up.
+                    let _ = ReleaseCapture();
+                    if clicked {
+                        notify_click(hwnd);
+                    }
                 }
                 LRESULT(0)
             }
@@ -970,6 +1225,25 @@ extern "system" fn quiet_button_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             },
         }
     }
+}
+
+/// Whether the mouse message being handled is real input: it came through
+/// this thread's input queue from a device, the user's own or one a
+/// remote-control tool such as AnyDesk injects. A message that another
+/// program posted (to forge a click) or sent has none.
+fn real_mouse_input() -> bool {
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: plain queries about the message this thread is handling;
+    // source outlives the call.
+    let known = unsafe { !InSendMessage().as_bool() && GetCurrentInputMessageSource(&mut source).is_ok() };
+    from_a_device(known.then_some(source))
+}
+
+/// The source Windows gives for the input message being handled names a
+/// device (mouse, touch, pen or touchpad, real or injected). A posted or
+/// sent message has none (IMDT_UNAVAILABLE), and no source is no device.
+fn from_a_device(source: Option<INPUT_MESSAGE_SOURCE>) -> bool {
+    source.is_some_and(|source| source.deviceType != IMDT_UNAVAILABLE)
 }
 
 /// Shows the button pressed or not.
@@ -991,12 +1265,14 @@ fn on_button(button: HWND, lparam: LPARAM) -> bool {
 }
 
 /// The parent hears BN_CLICKED, as from any button, while the click's
-/// input message is still this thread's last one.
+/// input message is still this thread's last one. It takes it because
+/// [`CLICK_IN_FLIGHT`] names the button meanwhile.
 fn notify_click(button: HWND) {
     // SAFETY: our own button and its parent window, on this thread.
     unsafe {
         let id = GetDlgCtrlID(button) as usize & 0xFFFF;
         if let Ok(parent) = GetParent(button) {
+            let _delivering = InFlight::new(button);
             SendMessageW(
                 parent,
                 WM_COMMAND,
@@ -1004,6 +1280,22 @@ fn notify_click(button: HWND) {
                 Some(LPARAM(button.0 as isize)),
             );
         }
+    }
+}
+
+/// Names `button` in [`CLICK_IN_FLIGHT`] until dropped.
+struct InFlight;
+
+impl InFlight {
+    fn new(button: HWND) -> InFlight {
+        CLICK_IN_FLIGHT.set(Some(button));
+        InFlight
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        CLICK_IN_FLIGHT.set(None);
     }
 }
 
@@ -1018,7 +1310,7 @@ struct Window {
 impl Window {
     /// Made hidden at the primary work area's corner, so its DPI is the
     /// primary monitor's until it is laid out and shown; left out of
-    /// capture before it can ever show.
+    /// capture (unless the user chose to show it) before it can ever show.
     fn new(ex_style: WINDOW_EX_STYLE, class: PCWSTR, title: &str, style: WINDOW_STYLE) -> Result<Window, String> {
         register_classes()?;
         let (_, work) = primary();
@@ -1098,8 +1390,8 @@ impl Drop for Window {
     }
 }
 
-/// The Drive consent window: centred on the primary monitor, on top of
-/// everything, Allow then Cancel.
+/// The consent window: centred on the primary monitor, on top of
+/// everything, the question's yes button then its no button.
 struct ConsentWindow {
     window: Window,
     fonts: Fonts,
@@ -1109,6 +1401,8 @@ struct ConsentWindow {
     cancel: HWND,
     title_text: String,
     body_text: String,
+    allow_text: String,
+    cancel_text: String,
 }
 
 impl ConsentWindow {
@@ -1119,14 +1413,17 @@ impl ConsentWindow {
             &text.title,
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         )?;
+        let wrapped = SS_NOPREFIX | SS_EDITCONTROL;
         let mut consent = ConsentWindow {
-            heading: window.child(w!("STATIC"), &text.title, SS_NOPREFIX, 0)?,
-            body: window.child(w!("STATIC"), &text.body, SS_NOPREFIX, 0)?,
+            heading: window.child(w!("STATIC"), &text.title, wrapped, 0)?,
+            body: window.child(w!("STATIC"), &text.body, wrapped, 0)?,
             allow: window.child(QUIET_BUTTON, &text.allow, 0, ID_ALLOW)?,
             cancel: window.child(QUIET_BUTTON, &text.cancel, 0, ID_REFUSE)?,
             fonts: Fonts::new(dpi_of(window.hwnd)),
             title_text: text.title.clone(),
             body_text: text.body.clone(),
+            allow_text: text.allow.clone(),
+            cancel_text: text.cancel.clone(),
             window,
         };
         consent.layout();
@@ -1144,21 +1441,34 @@ impl ConsentWindow {
         }
         drop(old);
         let px = |dips| scale(dips, dpi);
-        let (width, margin) = (px(CONSENT_WIDTH), px(16));
+        let (normal, bold) = (self.fonts.normal, self.fonts.bold);
+        let (width, margin, gap, bh) = (px(CONSENT_WIDTH), px(16), px(8), px(30));
         let inner = width - 2 * margin;
-        let line = line_height(self.fonts.normal);
-        let heading = measure(self.fonts.bold, &self.title_text, inner, DT_WORDBREAK)
-            .1
-            .max(line);
-        let body = measure(self.fonts.normal, &self.body_text, inner, DT_WORDBREAK)
-            .1
-            .max(line);
+        let line = line_height(normal);
+        let heading = measure(bold, &self.title_text, inner, WRAPPED).1.max(line);
+        // Both buttons as wide as the wider label needs (labels are short),
+        // half the row at most.
+        let label = |text: &str| measure(normal, text, 0, DT_SINGLELINE).0 + px(24);
+        let bw = label(&self.allow_text)
+            .max(label(&self.cancel_text))
+            .max(px(104))
+            .min((inner - gap) / 2);
+        // The body as tall as the primary work area lets it be: a longer one
+        // loses its middle, marked, never its end.
+        let (_, work) = primary();
+        let chrome = outer_size(hwnd, width, 0, dpi).1;
+        let room = (work.bottom - work.top - chrome - (2 * margin + heading + px(8 + 16) + bh)).max(line);
+        let body_text = fit_middle(&self.body_text, KEEP_TAIL, |text| {
+            let (w, h) = measure(normal, text, inner, WRAPPED);
+            w <= inner && h <= room
+        });
+        set_text(self.body, &body_text);
+        let body = measure(normal, &body_text, inner, WRAPPED).1.max(line);
         let mut y = margin;
         place(self.heading, margin, y, inner, heading);
         y += heading + px(8);
         place(self.body, margin, y, inner, body);
         y += body + px(16);
-        let (bw, bh, gap) = (px(104), px(30), px(8));
         place(self.allow, width - margin - 2 * bw - gap, y, bw, bh);
         place(self.cancel, width - margin - bw, y, bw, bh);
         self.window.resize_client(width, y + bh + margin, dpi);
@@ -1220,7 +1530,8 @@ impl ConsentWindow {
 
 /// The status window: a normal window (not on top, can be minimized) with
 /// the Drive state, the brain's label, a status line, the recipients, and
-/// Stop, Resume, Quit.
+/// Stop, Resume, Quit. It never takes the focus by itself, nor when its
+/// buttons are clicked; only a fatal error brings it in front.
 struct StatusWindow {
     window: Window,
     fonts: Fonts,
@@ -1297,14 +1608,16 @@ impl StatusWindow {
         self.window.resize_client(width, y + bh + margin, dpi);
     }
 
-    /// Shown at the bottom left of the primary work area, away from the
-    /// confirmations (bottom right) and the pill (top).
+    /// Shown at the bottom left of the primary work area, away from the pill
+    /// and the confirmations (top centre), above the other windows but
+    /// without taking the focus: the app the agent drives keeps it, and the
+    /// agent's keys still go there.
     fn show(&mut self) {
         let hwnd = self.window.hwnd;
         let (_, work) = primary();
         let (_, h) = window_size(hwnd);
         let margin = scale(16, dpi_of(hwnd));
-        // SAFETY: our own window.
+        // SAFETY: our own window; None puts it at the top (HWND_TOP).
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -1313,9 +1626,8 @@ impl StatusWindow {
                 (work.bottom - margin - h).max(work.top),
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOZORDER,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         }
         self.window.shown = Instant::now();
     }
@@ -1392,7 +1704,7 @@ impl PillWindow {
         drop(old);
         let px = |dips| scale(dips, dpi);
         let (monitor, work) = primary();
-        let height = line_height(self.fonts.bold) + px(12);
+        let height = pill_height(self.fonts.bold, dpi);
         let widest = (monitor.right - monitor.left - px(32)).max(px(160));
         let text_width = measure(self.fonts.bold, &self.text, 0, DT_SINGLELINE).0;
         let width = (text_width + height + px(8)).clamp(px(160), widest);
@@ -1403,7 +1715,7 @@ impl PillWindow {
                 hwnd,
                 None,
                 x,
-                work.top + px(6),
+                work.top + px(PILL_TOP),
                 width,
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1444,8 +1756,10 @@ impl PillWindow {
 }
 
 /// One confirmation: "Freefall wants to:", the summary, the countdown, then
-/// Allow and Deny. Bottom right of the primary work area, on top, never
-/// activated (a click leaves the focus where it is).
+/// Allow and Deny. Top centre of the primary work area, just below the
+/// pill, where Windows' notifications (bottom right) never cover it; on
+/// top, never activated (a click leaves the focus where it is); it beeps
+/// once as it opens.
 struct ConfirmWindow {
     window: Window,
     fonts: Fonts,
@@ -1476,7 +1790,7 @@ impl ConfirmWindow {
         let left = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
         let mut confirm = ConfirmWindow {
             title: window.child(w!("STATIC"), WANTS_TO, SS_NOPREFIX, 0)?,
-            summary: window.child(w!("STATIC"), &summary_text, SS_NOPREFIX, 0)?,
+            summary: window.child(w!("STATIC"), &summary_text, SS_NOPREFIX | SS_EDITCONTROL, 0)?,
             countdown: window.child(w!("STATIC"), &countdown_label(left), SS_NOPREFIX, 0)?,
             allow: window.child(QUIET_BUTTON, "Allow", 0, ID_ALLOW)?,
             deny: window.child(QUIET_BUTTON, "Deny", 0, ID_REFUSE)?,
@@ -1490,6 +1804,11 @@ impl ConfirmWindow {
         };
         confirm.layout();
         confirm.show();
+        // Once, as it opens: a question waits at the top of the screen.
+        // SAFETY: asks Windows to play its exclamation sound; returns at once.
+        unsafe {
+            let _ = MessageBeep(MB_ICONEXCLAMATION);
+        }
         Ok(confirm)
     }
 
@@ -1505,8 +1824,16 @@ impl ConfirmWindow {
         let px = |dips| scale(dips, dpi);
         let (width, margin) = (px(CONFIRM_WIDTH), px(12));
         let inner = width - 2 * margin;
-        let line = line_height(self.fonts.normal);
-        let summary = measure(self.fonts.normal, &self.summary_text, inner, DT_WORDBREAK)
+        let normal = self.fonts.normal;
+        let line = line_height(normal);
+        // At most SUMMARY_LINES lines: a longer summary loses its middle,
+        // marked, never its end (the target and the keys held).
+        let shown = fit_middle(&self.summary_text, KEEP_TAIL, |text| {
+            let (w, h) = measure(normal, text, inner, WRAPPED);
+            w <= inner && h <= SUMMARY_LINES * line
+        });
+        set_text(self.summary, &shown);
+        let summary = measure(normal, &shown, inner, WRAPPED)
             .1
             .clamp(line, SUMMARY_LINES * line);
         let mut y = margin;
@@ -1519,22 +1846,16 @@ impl ConfirmWindow {
         let (bw, bh, gap) = (px(88), px(28), px(8));
         place(self.allow, width - margin - 2 * bw - gap, y, bw, bh);
         place(self.deny, width - margin - bw, y, bw, bh);
-        let (w, h) = outer_size(hwnd, width, y + bh + margin, dpi);
-        // One slot per open confirmation, each as tall as the tallest can be.
-        let step = (SUMMARY_LINES + 2) * line + 2 * margin + px(4 + 6 + 10 + 8) + bh + 2;
+        let size = outer_size(hwnd, width, y + bh + margin, dpi);
+        // One slot per open confirmation, each as tall as the tallest can
+        // be, stacked down from just below the pill.
+        let step = (SUMMARY_LINES + 2) * line + 2 * margin + px(4 + 6 + 10 + CONFIRM_GAP) + bh + 2;
         let (_, work) = primary();
-        let bottom = work.bottom - margin - self.slot as i32 * step;
+        let first = work.top + px(PILL_TOP) + pill_height(self.fonts.bold, dpi) + px(CONFIRM_GAP);
+        let (x, y) = confirm_origin(work, size, first, step, self.slot);
         // SAFETY: our own window.
         unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                work.right - margin - w,
-                (bottom - h).max(work.top),
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let _ = SetWindowPos(hwnd, None, x, y, size.0, size.1, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 
@@ -1796,7 +2117,7 @@ impl StatusUi {
             window.status,
             &status_line(self.fatal.as_deref().unwrap_or(&self.status_text), hidden),
         );
-        set_text(window.recipients, &self.recipients);
+        set_text(window.recipients, &visible(&self.recipients));
         enable(window.stop, !fatal && !stopped);
         enable(window.resume, !fatal && stopped);
         if !fatal {
@@ -1821,6 +2142,12 @@ impl StatusUi {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+    use windows::Win32::UI::Input::{
+        IMDT_MOUSE, IMDT_PEN, IMDT_TOUCH, IMDT_TOUCHPAD, IMO_HARDWARE, IMO_INJECTED, IMO_SYSTEM, IMO_UNAVAILABLE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR, WM_KEYUP};
+
     use super::*;
 
     #[test]
@@ -1896,17 +2223,34 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "Drive mode lets an AI agent connected to Freefall (for example Claude, through Freefall's MCP \
-                 tools) use your real mouse and keyboard on your main screen.",
-                "While Freefall runs, screenshots of your main screen are sent to that agent.",
+                "Drive mode lets an AI agent that uses Freefall's MCP tools (Claude, Codex, Bionic or any other, \
+                 with any model) use your real mouse and keyboard on your main screen.",
+                "While Freefall runs, screenshots of your main screen are sent to that agent and to the model \
+                 provider it uses.",
                 "- Press Esc twice at any time to stop everything.",
                 "- Move the mouse or press a key while it acts to take over.",
-                "- Risky steps wait for your OK in a small Freefall window.",
+                "- Risky steps wait for your OK in a small Freefall window at the top of the screen.",
                 "- Windows running as administrator are out of its reach, and Esc may not reach Freefall while \
                  one of them is in front.",
                 "Your consent lasts until you quit Freefall.",
             ]
         );
+    }
+
+    #[test]
+    fn the_consent_names_no_single_agent_or_provider() {
+        let body = default_consent_text().body;
+        for words in [
+            "Claude",
+            "Codex",
+            "Bionic",
+            "any other",
+            "any model",
+            "the model provider",
+        ] {
+            assert!(body.contains(words), "{words}: {body}");
+        }
+        assert!(!body.contains("for example"), "no agent is the example: {body}");
     }
 
     #[test]
@@ -1929,6 +2273,7 @@ mod tests {
             label_line(""),
             status_line("", false),
             summary_text(""),
+            CUT_MARK.to_string(),
         ];
         for text in &texts {
             assert!(!text.contains(['\u{2013}', '\u{2014}']), "{text}");
@@ -1945,12 +2290,9 @@ mod tests {
         assert_eq!(status_line("Connected", true), "Connected");
         assert_eq!(
             status_line("Connected", false),
-            "Connected - Freefall's windows are not hidden from capture"
+            "Connected - Freefall's windows are not hidden from capture: the agent may see them"
         );
-        assert_eq!(
-            status_line(" ", false),
-            "Freefall's windows are not hidden from capture"
-        );
+        assert_eq!(status_line(" ", false), NOT_HIDDEN);
         assert_eq!(status_line("", true), "");
     }
 
@@ -1959,7 +2301,213 @@ mod tests {
         assert_eq!(summary_text("press enter\r\nin Chrome\u{7}"), "press enter\nin Chrome");
         assert_eq!(summary_text("  "), "(no description)");
         let long = summary_text(&"x".repeat(SUMMARY_MAX + 50));
-        assert!(long.ends_with("...") && long.chars().count() == SUMMARY_MAX, "{long}");
+        assert_eq!(long.chars().count(), SUMMARY_MAX, "{long}");
+        assert!(long.contains(" ... "), "never a silent cut: {long}");
+        assert!(long.ends_with(&"x".repeat(KEEP_TAIL)), "the end stays: {long}");
+    }
+
+    #[test]
+    fn a_summary_never_shows_invisible_format_characters() {
+        // A right-to-left override makes "txt.exe" read as "exe.txt".
+        assert_eq!(summary_text("open \u{202E}txt.exe\u{202C} now"), "open txt.exe now");
+        let invisible = [
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{202A}',
+            '\u{202B}',
+            '\u{202C}',
+            '\u{202D}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2062}',
+            '\u{2063}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{2067}',
+            '\u{2068}',
+            '\u{2069}',
+            '\u{FEFF}',
+            '\u{061C}',
+            '\u{E0041}',
+        ];
+        for c in invisible {
+            let code = c as u32;
+            assert_eq!(summary_text(&format!("type a{c}b")), "type ab", "U+{code:04X}");
+            assert_eq!(one_line(&format!("a{c}b"), 10), "ab", "U+{code:04X}");
+            assert_eq!(status_line(&format!("a{c}b"), true), "ab", "U+{code:04X}");
+            assert_eq!(visible(&format!("a{c}\nb")), "a\nb", "U+{code:04X}");
+        }
+        // What shows stays as it is: accents, other scripts, emoji.
+        let shown = "caf\u{e9} \u{5d0}\u{5d1} \u{1F600}";
+        assert_eq!(summary_text(shown), shown);
+        assert_eq!(one_line("a \u{200B} b", 10), "a b", "no double space left behind");
+    }
+
+    /// Lines `text` takes at `width` characters a line, a word too long for
+    /// a line broken too (as DT_EDITCONTROL does): a stand-in for DrawText.
+    fn lines_at(text: &str, width: usize) -> i32 {
+        text.split('\n')
+            .map(|line| line.chars().count().div_ceil(width).max(1) as i32)
+            .sum()
+    }
+
+    #[test]
+    fn a_nine_line_summary_shows_its_last_line_and_a_mark() {
+        // The review's case: every line typed is a Return, the last a command.
+        let summary = "type:\necho 1\necho 2\necho 3\necho 4\necho 5\necho 6\necho 7\nrm -rf ~/Documents \
+                       (the focused element is unknown)";
+        let eight = |text: &str| lines_at(text, 40) <= SUMMARY_LINES;
+        assert!(!eight(summary), "more than eight lines");
+        let shown = fit_middle(&summary_text(summary), KEEP_TAIL, eight);
+        assert!(eight(&shown), "{shown}");
+        assert!(shown.contains(CUT_MARK), "never a silent cut: {shown}");
+        assert!(
+            shown.ends_with("\nrm -rf ~/Documents (the focused element is unknown)"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_long_summary_keeps_its_start_and_its_end_around_a_mark() {
+        let tail = " (the focused element is unknown) (held: shift)";
+        let summary = format!("type \"{}\"{tail}", "word ".repeat(130));
+        assert!(summary.chars().count() > 700);
+        // At most SUMMARY_MAX characters first: the end stays.
+        let text = summary_text(&summary);
+        assert!(text.chars().count() <= SUMMARY_MAX, "{text}");
+        assert!(text.starts_with("type \"word word"), "{text}");
+        assert!(text.contains(" ... ") && text.ends_with(tail), "{text}");
+        // Then eight lines of 50 characters: the end still stays.
+        let eight = |text: &str| lines_at(text, 50) <= SUMMARY_LINES;
+        let shown = fit_middle(&text, KEEP_TAIL, eight);
+        assert!(eight(&shown), "{shown}");
+        assert!(shown.starts_with("type \"word word"), "{shown}");
+        assert!(shown.contains(" ... ") && shown.ends_with(tail), "{shown}");
+        assert!(shown.chars().count() > 300, "as much of the start as fits: {shown}");
+        // A word too long for a line (a URL) is cut the same way.
+        let url = format!("open https://example.com/{} (target: Chrome)", "a".repeat(700));
+        let text = summary_text(&url);
+        assert!(text.starts_with("open https://example.com/aaa"), "{text}");
+        assert!(
+            text.contains(CUT_MARK) && text.ends_with("aaa (target: Chrome)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_text_that_fits_is_never_cut() {
+        assert_eq!(
+            fit_middle("press enter\nin Chrome", KEEP_TAIL, |_| true),
+            "press enter\nin Chrome"
+        );
+        assert_eq!(summary_text("press enter (target)"), "press enter (target)");
+        // Nothing else fits: the mark alone, never an empty window.
+        assert_eq!(fit_middle("abc", KEEP_TAIL, |s| s == CUT_MARK), CUT_MARK);
+        assert_eq!(fit_middle("abc", KEEP_TAIL, |_| false), CUT_MARK);
+        // Characters, not bytes.
+        let accents = fit_middle(&"\u{e9}".repeat(700), 10, |s| s.chars().count() <= 100);
+        assert!(accents.chars().count() <= 100, "{accents}");
+        assert!(
+            accents.ends_with(&"\u{e9}".repeat(10)) && accents.contains(" ... "),
+            "{accents}"
+        );
+    }
+
+    #[test]
+    fn any_question_shows_plainly_in_the_consent_window() {
+        let asked = ConsentText {
+            title: "Freefall:\nwho receives\u{202E} your screen".into(),
+            body: "The brain sends frames to:\r\n- api.example.com\u{200B}\n\nYes shares it. No quits.\u{7}".into(),
+            allow: " Yes ".into(),
+            cancel: "No".into(),
+        };
+        assert_eq!(
+            shown_consent(&asked),
+            ConsentText {
+                title: "Freefall: who receives your screen".into(),
+                body: "The brain sends frames to:\n- api.example.com\n\nYes shares it. No quits.".into(),
+                allow: "Yes".into(),
+                cancel: "No".into(),
+            }
+        );
+        // Nothing left to show: plain words, never a blank button.
+        let blank = ConsentText {
+            title: "\u{200B}".into(),
+            body: String::new(),
+            allow: " ".into(),
+            cancel: "\u{202E}".into(),
+        };
+        let shown = shown_consent(&blank);
+        assert_eq!(
+            (shown.title.as_str(), shown.allow.as_str(), shown.cancel.as_str()),
+            ("Freefall", "Allow", "Cancel")
+        );
+        // The Drive consent shows as written.
+        assert_eq!(shown_consent(&default_consent_text()), default_consent_text());
+        // A very long question keeps its end (what the buttons do), marked.
+        let long = ConsentText {
+            body: format!("{}\nYes shares it. No quits.", "recipient, ".repeat(400)),
+            ..default_consent_text()
+        };
+        let body = shown_consent(&long).body;
+        assert!(
+            body.chars().count() <= CONSENT_BODY_MAX && body.contains(CUT_MARK),
+            "{body}"
+        );
+        assert!(body.ends_with("\nYes shares it. No quits."), "{body}");
+    }
+
+    #[test]
+    fn showing_the_windows_to_screen_sharing_is_a_plain_switch() {
+        for on in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(switch_on(Some(on)), "{on}");
+        }
+        for off in ["", "0", "false", "no", "off", "2", "enabled"] {
+            assert!(!switch_on(Some(off)), "{off}");
+        }
+        assert!(!switch_on(None));
+    }
+
+    #[test]
+    fn confirmations_open_top_centre_below_the_pill_and_stack_down() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        // At 200%, a window 360 DIP wide is 720 pixels wide.
+        let (size, first, step) = ((720, 400), 80, 450);
+        assert_eq!(
+            confirm_origin(work, size, first, step, 0),
+            (600, 80),
+            "centred, below the pill"
+        );
+        assert_eq!(
+            confirm_origin(work, size, first, step, 1),
+            (600, 530),
+            "the next one lower"
+        );
+        assert_eq!(
+            confirm_origin(work, size, first, step, 2),
+            (600, 632),
+            "inside the work area"
+        );
+        assert_eq!(confirm_origin(work, size, first, step, usize::MAX), (600, 632));
+        // A work area that does not start at 0 (a taskbar at the top or left).
+        let shifted = RECT {
+            left: 100,
+            top: 48,
+            right: 2020,
+            bottom: 1080,
+        };
+        assert_eq!(confirm_origin(shifted, size, 48 + 80, step, 0), (700, 128));
+        // Wider or taller than the work area: from its top left corner.
+        assert_eq!(confirm_origin(work, (2000, 2000), first, step, 0), (0, 0));
     }
 
     #[test]
@@ -2015,6 +2563,131 @@ mod tests {
         assert!(blocked.load(Ordering::SeqCst));
         drop(question);
         assert!(!blocked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn only_the_button_whose_click_is_in_flight_clicks() {
+        let (button, other) = (HWND(8 as *mut _), HWND(16 as *mut _));
+        assert!(in_flight(Some(button), button));
+        assert!(
+            !in_flight(None, button),
+            "a posted or sent WM_COMMAND: nothing in flight"
+        );
+        assert!(!in_flight(Some(other), button), "another button's click");
+        assert!(!in_flight(Some(HWND::default()), HWND::default()), "no button at all");
+    }
+
+    #[test]
+    fn only_input_from_a_device_clicks() {
+        let source = |device, origin| {
+            Some(INPUT_MESSAGE_SOURCE {
+                deviceType: device,
+                originId: origin,
+            })
+        };
+        assert!(from_a_device(source(IMDT_MOUSE, IMO_HARDWARE)), "the user's mouse");
+        assert!(
+            from_a_device(source(IMDT_MOUSE, IMO_INJECTED)),
+            "a remote tool such as AnyDesk"
+        );
+        assert!(from_a_device(source(IMDT_TOUCHPAD, IMO_HARDWARE)));
+        assert!(from_a_device(source(IMDT_TOUCH, IMO_HARDWARE)));
+        assert!(from_a_device(source(IMDT_PEN, IMO_SYSTEM)));
+        assert!(
+            !from_a_device(source(IMDT_UNAVAILABLE, IMO_UNAVAILABLE)),
+            "posted or sent"
+        );
+        assert!(!from_a_device(None), "no source");
+    }
+
+    /// A consent window that never shows, with its Allow button. These tests
+    /// send messages to their own windows only: no input, nothing on screen.
+    fn hidden_consent() -> (Window, HWND) {
+        let window = Window::new(
+            WINDOW_EX_STYLE(0),
+            w!("FreefallConsent"),
+            "Freefall test",
+            WS_OVERLAPPED,
+        )
+        .expect("a hidden window");
+        let allow = window.child(QUIET_BUTTON, "Allow", 0, ID_ALLOW).expect("a button");
+        place(allow, 0, 0, 100, 30);
+        (window, allow)
+    }
+
+    /// The clicks this thread's windows queued.
+    fn clicks() -> Vec<(HWND, u16)> {
+        EVENTS.with(|q| {
+            q.borrow_mut()
+                .drain(..)
+                .filter_map(|event| match event {
+                    Event::Click { window, id, .. } => Some((window, id)),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// Handles what was posted to this thread's windows.
+    fn handle_posted() {
+        let mut msg = MSG::default();
+        // SAFETY: this thread's own messages, handled at once.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    #[test]
+    fn a_forged_answer_is_never_a_click() {
+        let (window, allow) = hidden_consent();
+        let command = WPARAM(usize::from(ID_ALLOW) | ((BN_CLICKED as usize) << 16));
+        let from = LPARAM(allow.0 as isize);
+        // MK_LBUTTON down, at (5, 5) on the button.
+        let (down, on_it) = (WPARAM(1), LPARAM(5 | (5 << 16)));
+        let space = WPARAM(usize::from(VK_SPACE.0));
+        // SAFETY: messages to this test's own hidden window and button.
+        unsafe {
+            // Sent on this thread: BN_CLICKED, a press and a release, keys,
+            // and BM_CLICK as UI Automation's Invoke sends it.
+            SendMessageW(window.hwnd, WM_COMMAND, Some(command), Some(from));
+            SendMessageW(allow, WM_LBUTTONDOWN, Some(down), Some(on_it));
+            SendMessageW(allow, WM_LBUTTONUP, Some(WPARAM(0)), Some(on_it));
+            SendMessageW(allow, WM_KEYDOWN, Some(space), Some(LPARAM(0)));
+            SendMessageW(allow, WM_CHAR, Some(WPARAM(usize::from(b' '))), Some(LPARAM(0)));
+            SendMessageW(allow, WM_KEYUP, Some(space), Some(LPARAM(0)));
+            SendMessageW(allow, BM_CLICK, None, None);
+            // Posted, as any program running as the user can: the review's
+            // forged BN_CLICKED, a press and a release on the button, Space.
+            PostMessageW(Some(window.hwnd), WM_COMMAND, command, from).expect("posted");
+            PostMessageW(Some(allow), WM_LBUTTONDOWN, down, on_it).expect("posted");
+            PostMessageW(Some(allow), WM_LBUTTONUP, WPARAM(0), on_it).expect("posted");
+            PostMessageW(Some(allow), WM_KEYDOWN, space, LPARAM(0)).expect("posted");
+            PostMessageW(Some(allow), WM_KEYUP, space, LPARAM(0)).expect("posted");
+        }
+        handle_posted();
+        let clicked = clicks();
+        assert!(clicked.is_empty(), "only a real click answers: {clicked:?}");
+        // SAFETY: a plain query.
+        assert_ne!(unsafe { GetCapture() }, allow, "a forged press never takes the mouse");
+    }
+
+    #[test]
+    fn a_buttons_own_click_reaches_its_window_once() {
+        let (window, allow) = hidden_consent();
+        let (other, _) = hidden_consent();
+        // What the button does after a real press and release on it.
+        notify_click(allow);
+        assert_eq!(clicks(), [(window.hwnd, ID_ALLOW)]);
+        assert_eq!(CLICK_IN_FLIGHT.get(), None, "in flight only while it is delivered");
+        // To its own window only, and only while it is in flight.
+        let delivering = InFlight::new(allow);
+        assert!(own_click(window.hwnd, allow));
+        assert!(!own_click(other.hwnd, allow), "not that window's button");
+        drop(delivering);
+        assert!(!own_click(window.hwnd, allow));
     }
 
     #[test]
