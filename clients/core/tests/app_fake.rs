@@ -350,6 +350,65 @@ fn once_the_input_monitor_is_lost_resume_is_refused_and_the_ui_hears_why() {
 }
 
 #[test]
+fn once_the_input_monitor_is_back_only_the_users_resume_lifts_the_stop() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // rr2-heartbeat-latch-permanent: the app's monitor reports itself lost,
+    // then back once the app put its hooks back. Resume is refused while it
+    // is lost; back, nothing runs and no frame goes out until the user's
+    // Resume, which then works.
+    let (mut c, brain_end, h) = drive_client();
+    // 0: fine, 1: lost, 2: back (said once), 3: fine again.
+    let phase = Arc::new(AtomicU8::new(0));
+    let polled = phase.clone();
+    c.set_user_monitor(Box::new(move || match polled.load(Ordering::SeqCst) {
+        1 => vec![UserEvent::monitor_lost(1.0)],
+        2 => {
+            polled.store(3, Ordering::SeqCst);
+            vec![UserEvent::monitor_restored(2.0)]
+        }
+        _ => Vec::new(),
+    }));
+    let stopped = |why: &str| AppEvent::Stopped { reason: why.into() };
+    let (lost, back) = (stopped(reasons::MONITOR_LOST), stopped(reasons::MONITOR_RESTORED));
+    let (seen_lost, seen_back) = (lost.clone(), back.clone());
+    let (exit, heard, ()) = serve_with(&mut c, brain_end, NO_IDLE_FRAMES, move |b| {
+        b.until("media.frame.meta");
+        phase.store(1, Ordering::SeqCst);
+        b.heard(|e| *e == seen_lost);
+        assert_eq!(b.until("computer.input.nack")["scope"], json!("escape"));
+        b.app(AppCommand::Resume);
+        b.heard(|e| *e == seen_lost);
+        phase.store(2, Ordering::SeqCst);
+        b.heard(|e| *e == seen_back);
+        b.say("computer.commands", json!({"cmds": [drive("c1", "click 10 10")]}));
+        let r = b.until("computer.command.results");
+        assert_eq!(r["results"][0]["error"], json!("bad_command: stopped by the user"));
+        b.app(AppCommand::Resume);
+        b.heard(|e| *e == AppEvent::Resumed);
+        b.say("computer.commands", json!({"cmds": [drive("c2", "click 10 10")]}));
+        let r = b.until("computer.command.results");
+        assert_eq!(r["results"][0]["ok"], json!(true), "{r}");
+        b.until("media");
+        b.app(AppCommand::Quit);
+    });
+    assert_eq!(exit, Ok(AppExit::Quit));
+    let at = |wanted: &AppEvent| heard.iter().position(|e| e == wanted).expect("heard");
+    assert!(at(&lost) < at(&back) && at(&back) < at(&AppEvent::Resumed), "{heard:?}");
+    assert_eq!(
+        heard.iter().filter(|e| **e == AppEvent::Resumed).count(),
+        1,
+        "{heard:?}"
+    );
+    assert_eq!(
+        *h.grabs.borrow(),
+        2,
+        "the first frame, none while stopped, one after the batch"
+    );
+    assert!(posted(&h).contains(&"mouse_down left".to_string()), "{:?}", posted(&h));
+}
+
+#[test]
 fn a_closed_command_channel_is_a_quit() {
     let (mut c, _brain_end, h) = drive_client();
     let (app_tx, app_rx) = channel::<AppCommand>();

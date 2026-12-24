@@ -8,6 +8,11 @@
 //! arbiter ignores them. Input injected by any other program has another tag
 //! and counts as the user's, which is the safe side. Background mode posts
 //! window messages that never pass through these hooks.
+//!
+//! The agent's presses coming back through each hook tell that the hook is
+//! still there ([`Heartbeats`]). Why the hooks are lost ([`Loss`]) decides
+//! what the app does: it puts them back when only their heartbeat stopped,
+//! a few times at most ([`Reinstalls`]).
 
 use std::collections::VecDeque;
 
@@ -48,13 +53,56 @@ pub fn pumped(get_message: i32) -> Pumped {
     }
 }
 
-/// When the hook thread dies, Esc twice can no longer be seen: the monitor
-/// reports itself lost ([`UserEvent::monitor_lost`]) on every poll from
-/// then on. The session stops as Esc twice stops it (fail-safe), for good:
-/// the one-shot client's run ends, and the app's session refuses to resume
-/// until Freefall starts again.
+/// While the input hooks are lost ([`Loss`]), Esc twice can no longer be
+/// seen: the monitor reports itself lost ([`UserEvent::monitor_lost`]) on
+/// every poll. The session stops as Esc twice stops it (fail-safe) and
+/// refuses to resume: the one-shot client's run ends, and the app's session
+/// stays stopped until the app puts the hooks back and tells it
+/// ([`UserEvent::monitor_restored`]), then until the user's Resume.
 pub fn hooks_lost(t: f64) -> [UserEvent; 1] {
     [UserEvent::monitor_lost(t)]
+}
+
+/// Why the input hooks are lost (`win::monitor::loss`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loss {
+    /// The agent's own presses stopped coming back through a hook
+    /// ([`Heartbeats`]): Windows removed it on a busy PC, or a program
+    /// swallowed the agent's last presses. A new monitor puts the hooks back.
+    Heartbeat,
+    /// The hook thread's message loop ended unasked (an error, or a WM_QUIT
+    /// another program posted): the hooks went with it.
+    Thread,
+}
+
+/// How many times the app puts the input hooks back after their heartbeat
+/// stopped, within [`REINSTALL_WINDOW_S`]. A PC too busy to keep them loses
+/// them again and again: past this, Drive stays stopped until Freefall
+/// starts again.
+pub const MAX_REINSTALLS: usize = 3;
+/// The time [`MAX_REINSTALLS`] counts over: 10 minutes (s).
+pub const REINSTALL_WINDOW_S: f64 = 600.0;
+
+/// When the app put the input hooks back lately, oldest first.
+#[derive(Debug, Default)]
+pub struct Reinstalls {
+    at: VecDeque<f64>,
+}
+
+impl Reinstalls {
+    /// Whether the hooks may go back at `now` (s, a monotonic clock): fewer
+    /// than [`MAX_REINSTALLS`] reinstalls in the last [`REINSTALL_WINDOW_S`].
+    /// A yes counts as one.
+    pub fn allow(&mut self, now: f64) -> bool {
+        while self.at.front().is_some_and(|&t| now - t >= REINSTALL_WINDOW_S) {
+            self.at.pop_front();
+        }
+        if self.at.len() >= MAX_REINSTALLS {
+            return false;
+        }
+        self.at.push_back(now);
+        true
+    }
 }
 
 /// How long the agent's own keys, buttons and wheels may take to come back
@@ -66,15 +114,15 @@ pub const HEARTBEAT_S: f64 = 2.0;
 /// The most batches [`Heartbeat`] keeps waiting for.
 const HEARTBEAT_KEEP: usize = 4096;
 
-/// Watches for hooks Windows removed without notice. Every key, button and
-/// wheel record the agent posts carries EVENT_TAG and comes back through
-/// WH_KEYBOARD_LL or WH_MOUSE_LL while they work. A batch the agent posted
-/// over [`HEARTBEAT_S`] ago, with none of its presses seen since (the
-/// hooks never saw the agent press anything after it went out), means the
-/// hooks are gone: Esc twice could no longer be seen. Times are taken
+/// Watches one hook for its removal without notice ([`Heartbeats`] keep
+/// one per hook). Every key, button and wheel record the agent posts
+/// carries EVENT_TAG and comes back through its hook while that works. A
+/// batch the agent posted over [`HEARTBEAT_S`] ago, with none of the
+/// agent's presses seen by that hook since, means the hook is gone: for
+/// the keyboard hook, Esc twice could no longer be seen. Times are taken
 /// before a batch goes out, so a hook that answers before SendInput returns
 /// still counts. A press another program swallows is forgiven by the next
-/// one the hooks see.
+/// one the hook sees.
 #[derive(Debug, Default)]
 pub struct Heartbeat {
     /// When each batch with presses went out, oldest first, until the
@@ -112,6 +160,55 @@ impl Heartbeat {
     /// A new monitor: nothing waits.
     pub fn clear(&mut self) {
         self.waiting.clear();
+    }
+}
+
+/// One [`Heartbeat`] per hook. WH_KEYBOARD_LL sees the agent's keys come
+/// back and WH_MOUSE_LL its buttons and wheels, and Windows removes each
+/// hook on its own: a click the mouse hook still sees says nothing of the
+/// keyboard hook, which Esc twice needs, nor a key of the mouse hook, which
+/// the user's pointer needs to take over. Either one lost means the hooks
+/// are lost.
+#[derive(Debug, Default)]
+pub struct Heartbeats {
+    /// The agent's batches with keys, for the keyboard hook.
+    pub keys: Heartbeat,
+    /// Its batches with buttons or wheels, for the mouse hook.
+    pub mouse: Heartbeat,
+}
+
+impl Heartbeats {
+    pub const fn new() -> Heartbeats {
+        Heartbeats {
+            keys: Heartbeat::new(),
+            mouse: Heartbeat::new(),
+        }
+    }
+
+    /// A batch went out with `keys` key presses and `mouse` button and wheel
+    /// presses (`keys::presses`); `t` was taken before it was sent.
+    pub fn posted(&mut self, keys: usize, mouse: usize, t: f64) {
+        if keys > 0 {
+            self.keys.posted(t);
+        }
+        if mouse > 0 {
+            self.mouse.posted(t);
+        }
+    }
+
+    /// Whether a hook is gone at `now`: `key_seen` and `mouse_seen` are when
+    /// the keyboard hook and the mouse hook last saw one of the agent's
+    /// presses, each its own.
+    pub fn lost(&mut self, key_seen: Option<f64>, mouse_seen: Option<f64>, now: f64) -> bool {
+        let keys = self.keys.lost(key_seen, now);
+        let mouse = self.mouse.lost(mouse_seen, now);
+        keys || mouse
+    }
+
+    /// A new monitor: nothing waits.
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.mouse.clear();
     }
 }
 
@@ -266,6 +363,68 @@ mod tests {
             !agent_press(&mouse(WM_LBUTTONDOWN, 0, 0.0).unwrap()),
             "the user's own click"
         );
+    }
+
+    #[test]
+    fn each_hook_has_a_heartbeat_of_its_own() {
+        // rr2-heartbeat-one-seen-time: Windows removes WH_KEYBOARD_LL and
+        // WH_MOUSE_LL each on its own. A key batch at 10.0 that the keyboard
+        // hook never sees is not forgiven by a tagged click the mouse hook
+        // sees at 10.55, and the reverse.
+        let click = mouse(WM_LBUTTONDOWN, EXTRA_INFO, 10.55).unwrap();
+        let key = keyboard(WM_KEYDOWN, 0x41, EXTRA_INFO, 10.55).unwrap();
+        assert!(agent_press(&click) && agent_press(&key));
+        let mut beats = Heartbeats::new();
+        beats.posted(1, 0, 10.0);
+        assert!(!beats.lost(None, Some(click.t), 11.0), "still on its way");
+        assert!(beats.lost(None, Some(click.t), 12.1), "the keyboard hook is gone");
+        let mut beats = Heartbeats::new();
+        beats.posted(0, 1, 10.0);
+        assert!(!beats.lost(Some(key.t), None, 11.0));
+        assert!(beats.lost(Some(key.t), None, 12.1), "the mouse hook is gone");
+        // Each seen by its own hook: both alive.
+        let mut beats = Heartbeats::new();
+        beats.posted(1, 0, 10.0);
+        beats.posted(0, 1, 10.2);
+        assert!(!beats.lost(Some(10.1), Some(10.3), 30.0));
+        // A batch with both waits for both hooks.
+        let both = |key_seen, mouse_seen| {
+            let mut beats = Heartbeats::new();
+            beats.posted(2, 1, 40.0);
+            beats.lost(key_seen, mouse_seen, 42.1)
+        };
+        assert!(both(Some(40.1), None));
+        assert!(both(None, Some(40.1)));
+        assert!(!both(Some(40.1), Some(40.2)));
+        // Nothing pressed: nothing to wait for. A new monitor starts over.
+        beats.posted(0, 0, 50.0);
+        assert!(!beats.lost(None, None, 99.0));
+        beats.posted(1, 1, 60.0);
+        beats.clear();
+        assert!(!beats.lost(None, None, 99.0));
+    }
+
+    #[test]
+    fn the_hooks_go_back_three_times_in_ten_minutes_at_most() {
+        // rr2-heartbeat-latch-permanent: past the third reinstall within 10
+        // minutes, the PC is too busy to keep them and Drive stays stopped.
+        let mut r = Reinstalls::default();
+        assert!(r.allow(100.0));
+        assert!(r.allow(200.0));
+        assert!(r.allow(650.0));
+        assert!(!r.allow(699.9), "a fourth within 10 minutes of the first");
+        assert!(r.allow(700.0), "10 minutes after the first, two are left in the window");
+        assert!(!r.allow(799.0));
+        assert!(r.allow(800.0));
+        // Spread out, they never run out; three close together do.
+        let mut r = Reinstalls::default();
+        for k in 0..12 {
+            assert!(r.allow(f64::from(k) * 250.0), "reinstall {k}");
+        }
+        let mut r = Reinstalls::default();
+        assert!(r.allow(0.0) && r.allow(199.0) && r.allow(398.0));
+        assert!(!r.allow(597.0));
+        assert_eq!((MAX_REINSTALLS, REINSTALL_WINDOW_S), (3, 600.0));
     }
 
     #[test]

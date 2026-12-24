@@ -140,8 +140,12 @@ pub mod reasons {
     pub const STOPPED: &str = "Freefall is stopped";
     pub const CLOSED: &str = "the session ended";
     /// The user-input monitor is gone, so nothing sees Esc twice any more:
-    /// the stop stays until Freefall starts again, and Resume is refused.
+    /// the stop stays, and Resume is refused, until the monitor is back
+    /// ([`MONITOR_RESTORED`]) or Freefall starts again.
     pub const MONITOR_LOST: &str = crate::safety::MONITOR_LOST;
+    /// The user-input monitor is back after it was lost (the app put its
+    /// hooks back): the stop stays until the user resumes, as after Esc twice.
+    pub const MONITOR_RESTORED: &str = "Freefall watches for Esc twice again";
     /// Asked while the agent held a mouse button (a drag): the button is let
     /// go and the step denied at once, since it can no longer run as asked.
     /// The question never shows.
@@ -331,7 +335,8 @@ pub struct Client<T: Transport> {
     /// since the last `batch_finished`.
     batch_done: bool,
     /// The user-input monitor said it can no longer see the user's input:
-    /// stopped for good, `resume_input` refuses.
+    /// stopped, and `resume_input` refuses until it says it is back
+    /// (`UserEventKind::MonitorRestored`).
     monitor_lost: bool,
     /// Until when (session clock) the user's pointer moves are no takeover:
     /// they answered a question in the app UI and their hand leaves it.
@@ -1062,10 +1067,15 @@ impl<T: Transport> Client<T> {
     /// `cfg.takeover_grace_s`.
     ///
     /// A monitor that reports itself lost ([`UserEventKind::MonitorLost`])
-    /// stops the session for good: nothing would see Esc twice any more.
+    /// stops the session until it reports itself back
+    /// ([`UserEventKind::MonitorRestored`]) and the user resumes: nothing
+    /// would see Esc twice meanwhile.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         if e.kind == UserEventKind::MonitorLost {
             return self.lose_monitor(e);
+        }
+        if e.kind == UserEventKind::MonitorRestored {
+            return Ok(self.restore_monitor());
         }
         let leaving = e.kind == UserEventKind::MouseMove && self.leaving_question(e.t);
         self.last_input_t = Some(self.last_input_t.map_or(e.t, |t| t.max(e.t)));
@@ -1093,10 +1103,11 @@ impl<T: Transport> Client<T> {
     }
 
     /// The monitor can no longer see the user's input, so nothing would see
-    /// Esc twice: stop as it does, for good. The UI hears why once, also when
-    /// it was stopped already, since Resume no longer lifts the stop. A
-    /// monitor reports it on every poll while it lasts: once told and
-    /// stopped, that is no news (Ignore), and lines go on failing as stopped.
+    /// Esc twice: stop as it does, and refuse Resume until the monitor is
+    /// back (`restore_monitor`). The UI hears why once, also when it was
+    /// stopped already, since Resume no longer lifts the stop. A monitor
+    /// reports it on every poll while it lasts: once told and stopped, that
+    /// is no news (Ignore), and lines go on failing as stopped.
     fn lose_monitor(&mut self, e: UserEvent) -> Result<Decision, String> {
         self.arbiter.observe(e, false);
         let first = !std::mem::replace(&mut self.monitor_lost, true);
@@ -1105,7 +1116,7 @@ impl<T: Transport> Client<T> {
         }
         if first {
             self.log
-                .push("input monitor lost: stopped until Freefall starts again".into());
+                .push("input monitor lost: stopped, and Resume refused until it is back".into());
             if self.stopped {
                 self.events.push(AppEvent::Stopped {
                     reason: reasons::MONITOR_LOST.into(),
@@ -1116,8 +1127,28 @@ impl<T: Transport> Client<T> {
         Ok(Decision::KillAll)
     }
 
+    /// The monitor that reported itself lost sees the user's input again
+    /// ([`UserEventKind::MonitorRestored`]: the app put its hooks back, and
+    /// only the app's own monitor reports it). Resume works again, but the
+    /// session stays stopped until the user resumes, as after Esc twice:
+    /// losing the monitor stopped it, and nothing has lifted that since.
+    /// The UI hears why ([`AppEvent::Stopped`] with
+    /// [`reasons::MONITOR_RESTORED`]); the brain heard the stop already. A
+    /// monitor that was not lost changes nothing.
+    fn restore_monitor(&mut self) -> Decision {
+        if !std::mem::replace(&mut self.monitor_lost, false) {
+            return Decision::Ignore;
+        }
+        self.log
+            .push("input monitor back: stopped until the user resumes".into());
+        self.events.push(AppEvent::Stopped {
+            reason: reasons::MONITOR_RESTORED.into(),
+        });
+        Decision::Ignore
+    }
+
     /// The user-input monitor said it can no longer see the user's input:
-    /// stopped for good ([`Client::resume_input`] refuses).
+    /// stopped, and [`Client::resume_input`] refuses, until it is back.
     pub fn input_monitor_lost(&self) -> bool {
         self.monitor_lost
     }

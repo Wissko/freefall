@@ -69,9 +69,15 @@ pub enum UserEventKind {
     Scroll,
     /// Not the user's input: the monitor itself can no longer see it (its
     /// hooks or its connection are gone), so nothing sees Esc twice. Every
-    /// poll reports it again while it lasts. Everything stops, for good: a
-    /// session refuses to resume after it.
+    /// poll reports it again while it lasts. Everything stops, and a session
+    /// refuses to resume after it until the monitor reports itself back
+    /// ([`UserEventKind::MonitorRestored`]).
     MonitorLost,
+    /// Not the user's input either: a monitor that reported itself lost sees
+    /// the user's input again (the app put its hooks back). The session
+    /// stays stopped until the user resumes, as after Esc twice. Only the
+    /// app's own monitor reports it; nothing the brain sends can.
+    MonitorRestored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,6 +94,17 @@ impl UserEvent {
     pub fn monitor_lost(t: f64) -> UserEvent {
         UserEvent {
             kind: UserEventKind::MonitorLost,
+            tag: 0,
+            t,
+        }
+    }
+
+    /// What the app's monitor reports at `t` (its own clock) once it sees
+    /// the user's input again after [`UserEvent::monitor_lost`]: its hooks
+    /// are back.
+    pub fn monitor_restored(t: f64) -> UserEvent {
+        UserEvent {
+            kind: UserEventKind::MonitorRestored,
             tag: 0,
             t,
         }
@@ -149,7 +166,10 @@ impl InputArbiter {
                     Decision::Ignore
                 }
             }
-            UserEventKind::KeyUp | UserEventKind::MouseUp | UserEventKind::MonitorLost => Decision::Ignore,
+            UserEventKind::KeyUp
+            | UserEventKind::MouseUp
+            | UserEventKind::MonitorLost
+            | UserEventKind::MonitorRestored => Decision::Ignore,
         }
     }
 }
@@ -267,6 +287,16 @@ mod tests {
         a.observe(key(true, 0.2), false);
         assert_eq!(a.observe(UserEvent::monitor_lost(1.0), false), Decision::KillAll);
         assert_eq!(a.kill.reason(), Some("Esc pressed twice"));
+    }
+
+    #[test]
+    fn a_restored_monitor_is_no_input_and_lifts_no_stop() {
+        for busy in [false, true] {
+            let mut a = InputArbiter::new();
+            assert_eq!(a.observe(UserEvent::monitor_lost(1.0), busy), Decision::KillAll);
+            assert_eq!(a.observe(UserEvent::monitor_restored(2.0), busy), Decision::Ignore);
+            assert!(a.kill.stopped(), "only the user's Resume lifts the stop");
+        }
     }
 
     #[test]

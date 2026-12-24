@@ -1614,6 +1614,86 @@ fn a_monitor_lost_while_stopped_tells_the_ui_that_resume_no_longer_works() {
 }
 
 #[test]
+fn a_monitor_put_back_leaves_the_stop_to_the_users_resume() {
+    // rr2-heartbeat-latch-permanent: the app put its input hooks back after
+    // their heartbeat stopped. Lost: Resume is refused. Back: still stopped,
+    // nothing runs, nothing is asked, no frame. The user's Resume then works,
+    // as after Esc twice.
+    let (mut c, mut brain, h) = app_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+    ask(&mut brain, &mut c, "k1", 60.0);
+    c.take_app_events();
+    let stopped = |why: &str| AppEvent::Stopped { reason: why.into() };
+    // The app's monitor: lost on two polls, then back.
+    c.set_user_monitor(monitor(vec![
+        vec![UserEvent::monitor_lost(3.0)],
+        vec![UserEvent::monitor_lost(3.1)],
+        vec![UserEvent::monitor_restored(3.2)],
+    ]));
+    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert_eq!(
+        c.take_app_events(),
+        [
+            stopped(reasons::MONITOR_LOST),
+            closed("k1", false, reasons::MONITOR_LOST)
+        ]
+    );
+    assert!(h.held.borrow().is_empty());
+    assert!(!c.resume_input(), "lost: Resume is refused");
+    assert_eq!(c.take_app_events(), [stopped(reasons::MONITOR_LOST)]);
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "still lost: no news");
+    // Back: stopped all the same, the UI hears why and the brain nothing.
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    assert!(!c.input_monitor_lost());
+    assert!(c.is_stopped());
+    assert_eq!(c.take_app_events(), [stopped(reasons::MONITOR_RESTORED)]);
+    assert!(brain.idle());
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "click 10 10")]));
+    assert_eq!(r[0]["error"], json!("bad_command: stopped by the user"));
+    ask(&mut brain, &mut c, "k2", 60.0);
+    assert_eq!(brain.expect("confirm.reply"), reply("k2", false));
+    assert!(!c.capture_once().unwrap(), "no frame until the user resumes");
+    assert!(c.take_app_events().is_empty());
+    // The user's Resume then works, and Esc twice stops again.
+    assert!(c.resume_input());
+    assert!(!c.is_stopped());
+    assert_eq!(c.take_app_events(), [AppEvent::Resumed]);
+    let r = command(&mut brain, &mut c, json!([cmd("c3", "click 10 10")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(c.on_user_event(esc(5.0)).unwrap(), Decision::Ignore);
+    assert_eq!(c.on_user_event(esc(5.2)).unwrap(), Decision::KillAll);
+    assert!(c.is_stopped());
+
+    // Stopped by Esc twice before the monitor was lost: back, it still
+    // waits for the user's Resume.
+    let (mut c, _brain, _) = app_session();
+    c.on_user_event(esc(1.0)).unwrap();
+    assert_eq!(c.on_user_event(esc(1.2)).unwrap(), Decision::KillAll);
+    c.on_user_event(UserEvent::monitor_lost(2.0)).unwrap();
+    c.take_app_events();
+    assert_eq!(
+        c.on_user_event(UserEvent::monitor_restored(2.5)).unwrap(),
+        Decision::Ignore
+    );
+    assert!(c.is_stopped());
+    assert_eq!(c.take_app_events(), [stopped(reasons::MONITOR_RESTORED)]);
+    assert!(c.resume_input());
+    assert_eq!(c.take_app_events(), [AppEvent::Resumed]);
+
+    // A monitor that was never lost changes nothing.
+    let (mut c, mut brain, _) = app_session();
+    assert_eq!(
+        c.on_user_event(UserEvent::monitor_restored(1.0)).unwrap(),
+        Decision::Ignore
+    );
+    assert!(!c.is_stopped());
+    assert!(c.take_app_events().is_empty());
+    assert!(brain.idle());
+}
+
+#[test]
 fn a_confirmation_nobody_answers_in_time_is_a_no() {
     let (mut c, mut brain, _h) = app_session();
     ask(&mut brain, &mut c, "k1", 60.0);
