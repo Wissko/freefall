@@ -107,6 +107,29 @@ pub fn mouse_button(key: &str) -> Option<Button> {
     }
 }
 
+/// Shift, Ctrl, Alt or the Windows key, left or right, by the names the
+/// clients' key tables give them (`option` is Alt; `cmd` and `super` are
+/// the Windows key). Going down, one only changes what other keys and
+/// clicks do. Any other key acts the moment it goes down: Return sends,
+/// Backspace erases, a letter types, Caps Lock toggles.
+pub fn is_modifier(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "shift"
+            | "rightshift"
+            | "control"
+            | "ctrl"
+            | "rightcontrol"
+            | "alt"
+            | "option"
+            | "rightoption"
+            | "win"
+            | "cmd"
+            | "super"
+            | "rightcmd"
+    )
+}
+
 fn button_name(b: Button) -> &'static str {
     match b {
         Button::Left => "mouse_left",
@@ -334,6 +357,47 @@ mod tests {
         let typed = plan(&parse(r#"type "secret words""#).unwrap(), &MAP).unwrap();
         assert_eq!(typed[0].to_string(), "unicode 12 chars");
         assert!(plan(&parse("click 5000 5").unwrap(), &MAP).is_err());
+    }
+
+    #[test]
+    fn only_shift_ctrl_alt_and_the_windows_key_are_modifiers() {
+        for key in [
+            "shift",
+            "rightshift",
+            "control",
+            "ctrl",
+            "rightcontrol",
+            "alt",
+            "option",
+            "rightoption",
+            "win",
+            "cmd",
+            "super",
+            "rightcmd",
+            "Shift",
+        ] {
+            assert!(is_modifier(key), "{key}");
+        }
+        // Each of these acts when it goes down, and a button is no key.
+        for key in [
+            "return",
+            "enter",
+            "backspace",
+            "delete",
+            "forwarddelete",
+            "space",
+            "tab",
+            "escape",
+            "capslock",
+            "a",
+            "1",
+            "+",
+            "f4",
+            "mouse_left",
+            "",
+        ] {
+            assert!(!is_modifier(key), "{key}");
+        }
     }
 
     #[test]

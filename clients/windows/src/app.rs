@@ -642,16 +642,22 @@ pub const DRAG_DENIED: &str = "A step was denied: the agent held a mouse button 
 /// The same when the keys the agent held could not be let go first.
 pub const KEYS_DENIED: &str = "A step was denied: Freefall could not let go of the keys the agent held before \
      asking you.";
+/// The same when the agent held a key other than Shift, Ctrl, Alt or Win:
+/// let go for the question, it would have gone down again on Allow.
+pub const HELD_KEY_DENIED: &str = "A step was denied: the agent held down a key that acts by itself, such as \
+     Enter or Backspace, so allowing it would have pressed that key again.";
 /// The status line when the user's Allow reached the session after the
 /// question's time was up.
 pub const LATE_ANSWER: &str = "Your Allow came after the time was up, so that step was denied.";
 
 /// What the status line says when the session closes a question as
 /// `reason` and the user would not know why otherwise: it never showed (a
-/// drag, keys that could not be let go), or their Allow came too late.
+/// drag, a held key that acts by itself, keys that could not be let go), or
+/// their Allow came too late.
 pub fn closed_notice(reason: &str) -> Option<&'static str> {
     match reason {
         reasons::MID_DRAG => Some(DRAG_DENIED),
+        reasons::HELD_KEY => Some(HELD_KEY_DENIED),
         reasons::NOT_LET_GO => Some(KEYS_DENIED),
         reasons::TOO_LATE => Some(LATE_ANSWER),
         _ => None,
@@ -1504,6 +1510,7 @@ mod drive {
                 DRAG_DENIED,
                 KEYS_DENIED,
                 LATE_ANSWER,
+                super::super::HELD_KEY_DENIED,
                 INTERNAL_ERROR,
                 HOOKS_LOST_FATAL,
             ] {
@@ -1766,6 +1773,7 @@ mod tests {
         // rr-win32-mid-drag-denial-silent and CC-9: the session closes these
         // without the user's answer; the status line says why nothing ran.
         assert_eq!(closed_notice(reasons::MID_DRAG), Some(DRAG_DENIED));
+        assert_eq!(closed_notice(reasons::HELD_KEY), Some(HELD_KEY_DENIED));
         assert_eq!(closed_notice(reasons::NOT_LET_GO), Some(KEYS_DENIED));
         assert_eq!(closed_notice(reasons::TOO_LATE), Some(LATE_ANSWER));
         for quiet in [

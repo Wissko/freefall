@@ -1461,6 +1461,125 @@ fn a_question_asked_mid_drag_is_a_no_at_once_and_the_drag_lets_go() {
     assert!(brain.idle());
 }
 
+#[test]
+fn a_question_asked_while_the_agent_holds_a_key_that_acts_is_a_no_at_once() {
+    // cx2-1: a prompt-injected agent sends `hold return` (the user allows
+    // that one Return), then a line that asks. Let go for the question and
+    // pressed again after a yes, Return would send the draft a second time,
+    // Backspace would erase one more character, a letter would type again.
+    for key in ["return", "backspace", "x"] {
+        let (mut c, mut brain, h) = app_session();
+        let r = command(&mut brain, &mut c, json!([cmd("c1", &format!("hold {key}"))]));
+        assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+        label(&mut brain, &mut c, "Waiting for you");
+        c.take_app_events();
+        ask_about(&mut brain, &mut c, "k1", "c2", &format!("type \"ok\" (held: {key})"));
+        assert_eq!(brain.expect("confirm.reply"), reply("k1", false), "{key}");
+        // The question never shows; the UI hears why the step was denied.
+        assert_eq!(c.take_app_events(), [closed("k1", false, reasons::HELD_KEY)], "{key}");
+        assert!(h.held.borrow().is_empty(), "{key}");
+        assert_eq!(*h.released.borrow(), [vec![key.to_string()]], "let go of once");
+        assert_eq!(c.answer_confirm("k1", true), Ok(false), "nothing waits");
+        assert!(brain.idle(), "one reply, and nothing typed");
+        // The next lines run with nothing held: the key never goes down again.
+        label(&mut brain, &mut c, "Working");
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([cmd("c3", "press a"), cmd("c4", "type \"ok\"")]),
+        );
+        assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+        assert_eq!(
+            posted_lines(&h),
+            [
+                format!("key_down {key}"),
+                format!("key_up {key}"),
+                "key_down a".into(),
+                "key_up a".into(),
+                "unicode 2 chars".into(),
+            ]
+        );
+        assert!(h.held.borrow().is_empty(), "{key}");
+    }
+
+    // With a modifier held too, both go up and neither goes down again, even
+    // for a line with the cmd_id the question was about.
+    let (mut c, mut brain, h) = app_session();
+    command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "hold ctrl"), cmd("c2", "hold return")]),
+    );
+    ask_about(&mut brain, &mut c, "k1", "c3", "press w (held: control, return)");
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::HELD_KEY)]);
+    assert_eq!(*h.released.borrow(), [vec!["ctrl".to_string(), "return".to_string()]]);
+    let before = posted_lines(&h).len();
+    command(&mut brain, &mut c, json!([cmd("c3", "press w")]));
+    assert_eq!(posted_lines(&h)[before..], ["key_down w", "key_up w"]);
+
+    // Keys that cannot be let go: nobody can tell what is still down.
+    let (mut c, mut brain, h) = app_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold return")]));
+    *h.fail_release.borrow_mut() = true;
+    ask_about(&mut brain, &mut c, "k1", "c2", "type \"ok\" (held: return)");
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::NOT_LET_GO)]);
+    assert_eq!(c.answer_confirm("k1", true), Ok(false), "nothing waits");
+}
+
+#[test]
+fn an_approved_line_presses_only_the_held_modifier_again_then_its_own_keys() {
+    // cx2-1: `hold ctrl`, then "press w (held: control)". Ctrl goes up for
+    // the question; on Allow only Ctrl goes down again, then W.
+    let (mut c, mut brain, h) = app_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold ctrl")]));
+    label(&mut brain, &mut c, "Waiting for you");
+    c.take_app_events();
+    ask_about(&mut brain, &mut c, "k1", "c2", "press w (held: control)");
+    assert!(h.held.borrow().is_empty(), "ctrl went up before the question showed");
+    assert!(
+        matches!(&c.take_app_events()[..], [AppEvent::Confirm(p)] if p.cmd_id.as_deref() == Some("c2")),
+        "the question shows"
+    );
+    assert_eq!(c.answer_confirm("k1", true), Ok(true));
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", true));
+    label(&mut brain, &mut c, "Working");
+    let before = posted_lines(&h).len();
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "press w")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(posted_lines(&h)[before..], ["key_down ctrl", "key_down w", "key_up w"]);
+    assert_eq!(h.held.borrow().names(), ["ctrl"], "held again, as the brain expects");
+}
+
+#[test]
+fn a_held_mouse_button_still_makes_the_question_a_no_as_a_drag() {
+    // A key that acts is held as well: the drag decides. The button goes
+    // back to where it went down and up, then the key goes up, once.
+    let (mut c, mut brain, h) = app_session();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("c1", "hold return"),
+            cmd("c2", "move 10 72"),
+            cmd("c3", "hold mouse"),
+            cmd("c4", "move 640 360")
+        ]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    ask(&mut brain, &mut c, "k1", 60.0);
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::MID_DRAG)]);
+    assert!(h.held.borrow().is_empty());
+    let posted = posted_lines(&h);
+    assert_eq!(
+        posted[posted.len() - 3..],
+        ["mouse_move 10.5 72.5", "mouse_up left", "key_up return"]
+    );
+    assert_eq!(posted.iter().filter(|e| *e == "key_down return").count(), 1);
+}
+
 /// A Drive session whose user just answered a question (`k1`) with a click
 /// at 1.1 s on the monitor's clock, the brain working again; the user's
 /// grace after an answer lasts `grace_s`. The monitor's later polls hand out
