@@ -28,7 +28,9 @@ pub use crate::session::{AppEvent, PendingConfirm};
 pub enum AppCommand {
     /// The Stop button: what Esc twice does.
     Stop,
-    /// Resume after Esc twice or Stop.
+    /// Resume after Esc twice or Stop. Refused once the user-input monitor
+    /// is lost: the UI hears [`AppEvent::Stopped`] with
+    /// [`reasons::MONITOR_LOST`] again instead of [`AppEvent::Resumed`].
     Resume,
     /// The user's answer to a confirmation ([`AppEvent::Confirm`]).
     Confirm { confirm_id: String, approved: bool },
@@ -116,7 +118,10 @@ pub(crate) fn connect(
 /// `AppCommand::Quit` (or a closed command channel) returns `AppExit::Quit`,
 /// a closed connection `AppExit::BrainClosed`; anything else that fails is an
 /// error. Whatever ends the loop, what the agent holds is let go and every
-/// waiting confirmation is a no (`on_event` hears it) before it returns.
+/// waiting confirmation is a no (`on_event` hears it) before it returns. A
+/// brain that stops reading ends the loop too, once a write to it has waited
+/// [`crate::transport::WRITE_TIMEOUT`]: an app that waits for this thread to
+/// end waits longer than that.
 pub fn serve<T: Transport>(
     client: &mut Client<T>,
     commands: &Receiver<AppCommand>,
@@ -183,7 +188,10 @@ fn apply<T: Transport>(c: &mut Client<T>, commands: &Receiver<AppCommand>) -> Re
         };
         match command {
             AppCommand::Stop => c.stop_by_user()?,
-            AppCommand::Resume => c.resume_input(),
+            AppCommand::Resume => {
+                // Refused while the input monitor is lost; the UI hears why.
+                c.resume_input();
+            }
             AppCommand::Confirm { confirm_id, approved } => {
                 c.answer_confirm(&confirm_id, approved)?;
             }
@@ -291,6 +299,66 @@ mod tests {
         assert_eq!(create["data"]["modes"], json!(["dry-run", "drive"]));
         assert_eq!(create["data"]["drive_consent"], json!(true));
         assert_eq!(create["data"]["platform"], "windows");
+    }
+
+    #[test]
+    fn a_brain_that_stops_reading_ends_the_loop_and_the_agent_lets_go() {
+        use crate::protocol::{Mode, encode, ev};
+        use serde_json::json;
+        use std::sync::mpsc::channel;
+        use tungstenite::Message;
+
+        // The brain starts the session, has the agent hold shift once the
+        // first frame is in, then hangs with its socket open: it never reads
+        // again.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let (hung_tx, hung_rx) = channel::<()>();
+        let brain = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _create = ws.read().unwrap();
+            let created = json!({"session": "s_1", "brain": "freefall/0.2"});
+            let say = |kind, data| Message::text(encode(kind, Some("s_1"), 0.0, 1, &data));
+            ws.send(say(ev::SESSION_CREATED, created)).unwrap();
+            while !matches!(ws.read().expect("the first frame"), Message::Binary(_)) {}
+            let hold = json!({"cmds": [{"cmd_id": "c1", "line": "hold shift", "frame_seq": 1, "mode": "drive"}]});
+            ws.send(say(ev::COMMANDS, hold)).unwrap();
+            let _ = hung_rx.recv_timeout(Duration::from_secs(60));
+        });
+        // The session on a thread of its own, as in the app: a write that
+        // blocked for good fails this test instead of hanging it.
+        let (done_tx, done_rx) = channel();
+        std::thread::spawn(move || {
+            let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+            t.set_write_timeout(Duration::from_millis(300)).unwrap();
+            let (backends, h) = crate::fakes::backends(None);
+            let mut cfg = ClientConfig::new("freefall-windows/0.3");
+            cfg.mode = Mode::Drive;
+            cfg.drive_consent = true;
+            cfg.confirm_ui = true;
+            let mut c = Client::new(cfg, t, backends);
+            c.start(Duration::from_secs(5)).unwrap();
+            let (_ui, commands) = channel::<AppCommand>();
+            let cadence = Cadence {
+                poll_ms: 1,
+                frame_every_ms: 1,
+            };
+            let exit = serve(&mut c, &commands, &mut |_| {}, &cadence);
+            let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+            let held = h.held.borrow().names();
+            let released = h.released.borrow().clone();
+            let _ = done_tx.send((exit, posted, held, released));
+        });
+        let done = done_rx.recv_timeout(Duration::from_secs(30));
+        hung_tx.send(()).unwrap();
+        brain.join().unwrap();
+        let (exit, posted, held, released) =
+            done.expect("serve still blocked in a write to a brain that stopped reading");
+        assert!(matches!(exit, Ok(AppExit::BrainClosed(_))), "{exit:?}");
+        assert!(posted.iter().any(|e| e == "key_down shift"), "{posted:?}");
+        assert!(held.is_empty(), "shift let go on the way out");
+        assert_eq!(released.last(), Some(&vec!["shift".to_string()]));
     }
 
     #[test]

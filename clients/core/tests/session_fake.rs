@@ -10,7 +10,7 @@ use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
-use freefall_client_core::session::{TOOK_OVER_ERROR, reasons};
+use freefall_client_core::session::{TAKEOVER_GRACE_S, TOOK_OVER_ERROR, reasons};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{AppEvent, Client, ClientConfig, PendingConfirm};
 use serde_json::{Value, json};
@@ -619,6 +619,31 @@ fn esc(t: f64) -> UserEvent {
     }
 }
 
+/// The user's own input of `kind` at `t` (the monitor's clock).
+fn user(kind: UserEventKind, t: f64) -> UserEvent {
+    UserEvent { kind, tag: 0, t }
+}
+
+fn mv(t: f64) -> UserEvent {
+    user(UserEventKind::MouseMove, t)
+}
+
+const KEY: UserEvent = UserEvent {
+    kind: UserEventKind::KeyDown { escape: false },
+    tag: 0,
+    t: 1.0,
+};
+
+/// The brain's label, handled.
+fn label(brain: &mut Brain, c: &mut Client<MemTransport>, label: &str) {
+    brain.say("computer.label.updated", json!({ "label": label }));
+    c.pump(T).unwrap();
+}
+
+fn posted_lines(h: &FakeHandles) -> Vec<String> {
+    h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect()
+}
+
 #[test]
 fn escape_twice_releases_what_the_agent_holds() {
     let (mut c, mut brain, h) = drive_session();
@@ -1083,11 +1108,12 @@ fn a_confirmation_waits_for_the_app_and_only_the_users_yes_approves() {
     let (mut c, mut brain, _h) = app_session();
     ask(&mut brain, &mut c, "k1", 30.0);
     assert!(brain.idle(), "no answer before the user gives one");
+    // A second less than the brain's: it started counting first.
     let asked = PendingConfirm {
         confirm_id: "k1".into(),
         cmd_id: Some("c9".into()),
         summary: "press return (send)".into(),
-        countdown_s: 30.0,
+        countdown_s: 29.0,
     };
     assert_eq!(c.take_app_events(), [AppEvent::Confirm(asked)]);
     assert_eq!(c.answer_confirm("k1", true), Ok(true));
@@ -1109,9 +1135,336 @@ fn a_confirmation_waits_for_the_app_and_only_the_users_yes_approves() {
     ask(&mut brain, &mut c, "k3", 3600.0);
     let shown = c.take_app_events();
     assert!(
-        matches!(&shown[..], [AppEvent::Confirm(p)] if p.countdown_s == 60.0),
+        matches!(&shown[..], [AppEvent::Confirm(p)] if p.countdown_s == 59.0),
         "{shown:?}"
     );
+}
+
+#[test]
+fn a_question_closes_here_a_second_before_the_brain_gives_up() {
+    // The brain counts from when it sent the question: a yes this side took
+    // after its own time is up would reach a brain that no longer waits.
+    let (mut c, mut brain, _h) = app_session();
+    ask(&mut brain, &mut c, "k1", 1.25);
+    let shown = c.take_app_events();
+    let [AppEvent::Confirm(p)] = &shown[..] else {
+        panic!("{shown:?}")
+    };
+    assert_eq!(p.countdown_s, 0.25, "what the UI counts down");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        c.answer_confirm("k1", true),
+        Ok(false),
+        "within the brain's time, not ours"
+    );
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert_eq!(c.take_app_events(), [closed("k1", false, reasons::TIMED_OUT)]);
+    // A second or less leaves no time here at all.
+    ask(&mut brain, &mut c, "k2", 1.0);
+    c.expire_confirms().unwrap();
+    assert_eq!(brain.expect("confirm.reply"), reply("k2", false));
+}
+
+#[test]
+fn a_line_approved_after_a_long_read_runs_on_the_frame_it_was_planned_on() {
+    // The brain planned on frame 1, then asked. The user reads for a while,
+    // with an idle frame every second: far more than the 16 kept before.
+    let (mut c, mut brain, h) = app_session();
+    ask(&mut brain, &mut c, "k1", 60.0);
+    for _ in 0..40 {
+        assert!(c.capture_once().unwrap());
+    }
+    while !brain.idle() {}
+    assert_eq!(c.answer_confirm("k1", true), Ok(true));
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", true));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "press return"), cmd("c2", "click 10 10")]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    assert_eq!(
+        posted_lines(&h),
+        [
+            "key_down return",
+            "key_up return",
+            "mouse_move 10.5 10.5",
+            "mouse_down left",
+            "mouse_up left"
+        ]
+    );
+}
+
+#[test]
+fn past_the_frames_kept_only_lines_without_coordinates_still_run() {
+    let (mut c, mut brain, h) = drive_session();
+    // Many more frames than are ever kept: frame 1 is long gone.
+    for n in 0..1100 {
+        assert!(c.capture_once().unwrap());
+        if n % 100 == 0 {
+            while !brain.idle() {}
+        }
+    }
+    while !brain.idle() {}
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("c1", "press return"),
+            cmd("c2", "type \"x\""),
+            cmd("c3", "hold shift"),
+            cmd("c4", "release shift"),
+            cmd("c5", "click 10 10"),
+            {"cmd_id": "c6", "line": "press return", "frame_seq": 5000, "mode": "drive"},
+        ]),
+    );
+    for res in &r[..4] {
+        assert_eq!(res["ok"], json!(true), "{res}");
+    }
+    assert_eq!(
+        r[4]["error"],
+        json!("no_frame_mapping"),
+        "coordinates need their own frame"
+    );
+    assert_eq!(r[5]["error"], json!("no_frame_mapping"), "a frame never sent");
+    assert_eq!(
+        posted_lines(&h),
+        [
+            "key_down return",
+            "key_up return",
+            "unicode 1 chars",
+            "key_down shift",
+            "key_up shift"
+        ]
+    );
+}
+
+#[test]
+fn a_question_asked_while_the_agent_holds_a_key_is_answered_with_the_pointer() {
+    // The brain asks with shift held on purpose: "press delete (held: shift)".
+    let (mut c, mut brain, h) = app_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+    label(&mut brain, &mut c, "Waiting for you");
+    ask(&mut brain, &mut c, "k1", 60.0);
+    c.take_app_events();
+    // The user's hand goes to Allow and clicks it: no takeover, shift stays.
+    let to_allow = vec![
+        mv(2.0),
+        mv(2.05),
+        mv(2.1),
+        mv(2.15),
+        user(UserEventKind::Scroll, 2.18),
+        user(UserEventKind::MouseDown, 2.2),
+        user(UserEventKind::MouseUp, 2.25),
+    ];
+    c.set_user_monitor(monitor(vec![to_allow]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    assert!(brain.idle(), "no NACK and no answer yet");
+    assert_eq!(h.held.borrow().names(), ["shift"]);
+    assert_eq!(c.answer_confirm("k1", true), Ok(true));
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", true));
+    // The line runs as the user approved it: with shift.
+    label(&mut brain, &mut c, "Working");
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "press delete")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(posted_lines(&h), ["key_down shift", "key_down delete", "key_up delete"]);
+    // A key while a question waits still takes over, and lets go.
+    label(&mut brain, &mut c, "Waiting for you");
+    ask(&mut brain, &mut c, "k2", 60.0);
+    c.take_app_events();
+    assert_eq!(c.on_user_event(KEY).unwrap(), Decision::Interrupt);
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "user-input", "cmd_ids": [], "released": ["shift"]})
+    );
+    assert_eq!(brain.expect("confirm.reply"), reply("k2", false));
+    assert_eq!(
+        c.take_app_events(),
+        [AppEvent::TookOver, closed("k2", false, reasons::TOOK_OVER)]
+    );
+}
+
+#[test]
+fn a_question_asked_mid_drag_is_a_no_at_once_and_the_drag_lets_go() {
+    // The user's pointer on its way to the question would move what the
+    // agent drags.
+    let (mut c, mut brain, h) = app_session();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("c1", "move 10 72"),
+            cmd("c2", "hold mouse"),
+            cmd("c3", "move 640 360")
+        ]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    ask(&mut brain, &mut c, "k1", 60.0);
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    assert!(
+        !c.take_app_events().iter().any(|e| matches!(e, AppEvent::Confirm(_))),
+        "nothing to show"
+    );
+    assert!(h.held.borrow().is_empty());
+    let posted = posted_lines(&h);
+    assert_eq!(
+        posted[posted.len() - 2..],
+        ["mouse_move 10.5 72.5", "mouse_up left"],
+        "let go where the button went down"
+    );
+    assert_eq!(c.answer_confirm("k1", true), Ok(false), "nothing waits");
+    assert!(brain.idle());
+}
+
+/// A Drive session whose user just answered a question (`k1`) with a click
+/// at 1.1 s on the monitor's clock, the brain working again; the user's
+/// grace after an answer lasts `grace_s`. The monitor's later polls hand out
+/// `after`, one batch each.
+fn answered(grace_s: f64, approved: bool, after: Vec<Vec<UserEvent>>) -> (Client<MemTransport>, Brain, FakeHandles) {
+    let (mut c, mut brain, h) = app_session();
+    c.cfg.takeover_grace_s = grace_s;
+    label(&mut brain, &mut c, "Waiting for you");
+    ask(&mut brain, &mut c, "k1", 60.0);
+    // The click on Allow or Deny.
+    let click = vec![
+        mv(1.0),
+        user(UserEventKind::MouseDown, 1.05),
+        user(UserEventKind::MouseUp, 1.1),
+    ];
+    c.set_user_monitor(monitor([vec![click], after].concat()));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    assert_eq!(c.answer_confirm("k1", approved), Ok(true));
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", approved));
+    // The brain goes on at once: the agent is busy.
+    label(&mut brain, &mut c, "Working");
+    c.take_app_events();
+    (c, brain, h)
+}
+
+#[test]
+fn the_users_hand_leaving_an_answered_question_is_no_takeover() {
+    for approved in [true, false] {
+        // As many moves as it takes, three within a quarter second and more.
+        let away: Vec<UserEvent> = (0..12).map(|i| mv(1.15 + 0.02 * i as f64)).collect();
+        let (mut c, mut brain, _) = answered(TAKEOVER_GRACE_S, approved, vec![away]);
+        assert_eq!(c.poll_user().unwrap(), Decision::Ignore, "approved {approved}");
+        assert!(brain.idle(), "no NACK");
+        assert!(c.take_app_events().is_empty());
+    }
+}
+
+#[test]
+fn the_grace_after_an_answer_covers_moves_only_and_ends() {
+    // A click, a key or a scroll still takes over at once.
+    for kind in [
+        UserEventKind::MouseDown,
+        UserEventKind::KeyDown { escape: false },
+        UserEventKind::Scroll,
+    ] {
+        let (mut c, mut brain, _) = answered(TAKEOVER_GRACE_S, true, vec![]);
+        assert_eq!(
+            c.on_user_event(user(kind, 1.2)).unwrap(),
+            Decision::Interrupt,
+            "{kind:?}"
+        );
+        assert_eq!(brain.expect("computer.input.nack")["scope"], json!("user-input"));
+    }
+    // Esc twice still stops at once.
+    let both = vec![vec![mv(1.15), esc(1.2), mv(1.25), esc(1.4)]];
+    let (mut c, mut brain, _) = answered(TAKEOVER_GRACE_S, true, both);
+    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+    assert!(c.is_stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("user-input"));
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    // Over: moves take over again.
+    let (mut c, mut brain, _) = answered(0.05, true, vec![vec![mv(5.0), mv(5.05), mv(5.1)]]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("user-input"));
+    // A new monitor may start its clock again: the answer's time on the
+    // old one says nothing about its moves.
+    let (mut c, mut brain, _) = answered(0.05, true, vec![]);
+    std::thread::sleep(Duration::from_millis(100));
+    c.set_user_monitor(monitor(vec![vec![mv(0.1), mv(0.15), mv(0.2)]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("user-input"));
+}
+
+#[test]
+fn moves_timed_within_the_grace_but_polled_after_it_are_no_takeover_either() {
+    // A long line ran right after the answer: what the monitor saw meanwhile
+    // is polled only once the grace is over on this side's clock.
+    let polled_late = vec![vec![mv(1.15), mv(1.2), mv(1.25)], vec![mv(1.4), mv(1.45), mv(1.5)]];
+    let (mut c, mut brain, _) = answered(0.2, true, polled_late);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        c.poll_user().unwrap(),
+        Decision::Ignore,
+        "timed within 0.2 s of the click"
+    );
+    assert!(brain.idle());
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt, "timed after it");
+}
+
+#[test]
+fn a_lost_input_monitor_stops_for_good_and_resume_is_refused() {
+    let (mut c, mut brain, h) = app_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+    ask(&mut brain, &mut c, "k1", 60.0);
+    c.take_app_events();
+    // The monitor reports itself lost on every poll from then on.
+    c.set_user_monitor(Box::new(|| vec![UserEvent::monitor_lost(3.0)]));
+    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "escape", "cmd_ids": [], "released": ["shift"]})
+    );
+    assert_eq!(brain.expect("confirm.reply"), reply("k1", false));
+    let lost = AppEvent::Stopped {
+        reason: reasons::MONITOR_LOST.into(),
+    };
+    assert_eq!(
+        c.take_app_events(),
+        [lost.clone(), closed("k1", false, reasons::MONITOR_LOST)]
+    );
+    assert!(c.input_monitor_lost());
+    // Still lost at the next poll: no news, nothing more goes out.
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    assert!(brain.idle());
+    assert!(c.take_app_events().is_empty());
+    // Resume is refused: the stop stays, and the UI hears why again.
+    assert!(!c.resume_input());
+    assert!(c.is_stopped());
+    assert_eq!(c.take_app_events(), [lost]);
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "click 10 10")]));
+    assert_eq!(r[0]["error"], json!("bad_command: stopped by the user"));
+    ask(&mut brain, &mut c, "k2", 60.0);
+    assert_eq!(brain.expect("confirm.reply"), reply("k2", false));
+    assert!(!c.capture_once().unwrap());
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
+fn a_monitor_lost_while_stopped_tells_the_ui_that_resume_no_longer_works() {
+    let (mut c, mut brain, _) = app_session();
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert_eq!(c.on_user_event(esc(1.2)).unwrap(), Decision::KillAll);
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    let stopped = |why: &str| AppEvent::Stopped { reason: why.into() };
+    assert_eq!(c.take_app_events(), [stopped(reasons::ESC_TWICE)]);
+    assert_eq!(
+        c.on_user_event(UserEvent::monitor_lost(2.0)).unwrap(),
+        Decision::KillAll
+    );
+    assert_eq!(c.take_app_events(), [stopped(reasons::MONITOR_LOST)]);
+    assert!(!c.resume_input());
+    assert!(c.is_stopped());
+    assert_eq!(c.take_app_events(), [stopped(reasons::MONITOR_LOST)]);
+    // Esc twice and Resume work as before in a session whose monitor is fine.
+    let (mut c, _brain, _) = app_session();
+    c.stop_by_user().unwrap();
+    assert!(c.resume_input());
+    assert!(!c.is_stopped());
 }
 
 #[test]
@@ -1343,7 +1696,8 @@ fn after_a_takeover_what_the_brain_sent_before_it_heard_never_runs() {
     command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
     ask(&mut brain, &mut c, "k1", 60.0);
     c.take_app_events();
-    assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Interrupt);
+    // A key: while a question waits, the user's pointer goes to it.
+    assert_eq!(c.on_user_event(KEY).unwrap(), Decision::Interrupt);
     assert_eq!(
         brain.expect("computer.input.nack"),
         json!({"scope": "user-input", "cmd_ids": [], "released": ["shift"]})

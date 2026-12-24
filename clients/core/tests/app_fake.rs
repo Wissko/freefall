@@ -11,6 +11,7 @@ use freefall_client_core::app::{self, AppCommand, AppExit, Cadence};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::protocol::Mode;
+use freefall_client_core::safety::UserEvent;
 use freefall_client_core::session::reasons;
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{AppEvent, Client, ClientConfig};
@@ -324,6 +325,28 @@ fn a_failure_ends_the_loop_but_still_lets_go() {
     let error = exit.unwrap_err();
     assert!(error.contains("unknown event"), "{error}");
     assert!(h.held.borrow().is_empty(), "let go on the way out");
+}
+
+#[test]
+fn once_the_input_monitor_is_lost_resume_is_refused_and_the_ui_hears_why() {
+    let (mut c, brain_end, h) = drive_client();
+    // A monitor whose hooks are gone says so on every poll.
+    c.set_user_monitor(Box::new(|| vec![UserEvent::monitor_lost(1.0)]));
+    let lost = AppEvent::Stopped {
+        reason: reasons::MONITOR_LOST.into(),
+    };
+    let wanted = lost.clone();
+    let (exit, heard, ()) = serve_with(&mut c, brain_end, NO_IDLE_FRAMES, move |b| {
+        b.heard(|e| *e == wanted);
+        assert_eq!(b.until("computer.input.nack")["scope"], json!("escape"));
+        b.app(AppCommand::Resume);
+        b.heard(|e| *e == wanted);
+        b.app(AppCommand::Quit);
+    });
+    assert_eq!(exit, Ok(AppExit::Quit));
+    assert_eq!(heard.iter().filter(|e| **e == lost).count(), 2, "{heard:?}");
+    assert!(!heard.contains(&AppEvent::Resumed), "{heard:?}");
+    assert_eq!(*h.grabs.borrow(), 0, "no frame once nothing sees Esc twice");
 }
 
 #[test]
