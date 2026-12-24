@@ -7,8 +7,9 @@ and tested on its own:
     python3 scripts/dmg_brain.py stage  --app APP --cache DIR  runtime + pinned brain into APP/Contents/Resources/brain
     python3 scripts/dmg_brain.py sign   --app APP [--identity ID]  sign the brain inside out, then the app
     python3 scripts/dmg_brain.py plan                          which release steps the environment allows
-    python3 scripts/dmg_brain.py lock                          regenerate scripts/brain-lock.txt and
-                                                               scripts/brain-lock-windows.txt (needs uv)
+    python3 scripts/dmg_brain.py lock                          regenerate all brain locks (needs uv)
+    python3 scripts/dmg_brain.py lock --target windows         regenerate scripts/brain-lock-windows.txt
+    python3 scripts/dmg_brain.py lock --target windows-arm64   regenerate scripts/brain-lock-windows-arm64.txt
     python3 scripts/dmg_brain.py leaks  --app APP              fail if the build root or home folder is inside APP
     python  scripts/dmg_brain.py check-lock   --target windows  the Windows lock matches the pins (build-msi.ps1)
     python  scripts/dmg_brain.py check-report --target windows --report FILE
@@ -56,6 +57,7 @@ LOCK = ROOT / "scripts" / "brain-lock.txt"  # every wheel the brain installs, by
 # The Windows MSI's brain (clients/windows/packaging/build-msi.ps1): base
 # dependencies only, for the python.org embeddable Python's minor version.
 WINDOWS_LOCK = ROOT / "scripts" / "brain-lock-windows.txt"
+WINDOWS_ARM64_LOCK = ROOT / "scripts" / "brain-lock-windows-arm64.txt"
 WINDOWS_PY_MINOR = "3.13"
 INDEX_URL = "https://pypi.org/simple"
 BRAIN_DIR = "Contents/Resources/brain"  # inside Freefall.app
@@ -245,6 +247,7 @@ def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str], nam
 TARGETS = {
     "macos": (LOCK, "aarch64-apple-darwin", "darwin", BRAIN_EXTRAS, PY_MINOR),
     "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", (), WINDOWS_PY_MINOR),
+    "windows-arm64": (WINDOWS_ARM64_LOCK, "aarch64-pc-windows-msvc", "win32", (), WINDOWS_PY_MINOR),
 }
 
 
@@ -266,8 +269,7 @@ def check_target_lock(target: str, root: Path = ROOT) -> dict[str, str]:
 
 
 def write_lock(root: Path = ROOT, target: str = "macos") -> None:
-    """Regenerate a hash lock (scripts/brain-lock.txt for the DMG,
-    scripts/brain-lock-windows.txt for the MSI) from pyproject.toml's exact pins
+    """Regenerate a target's hash lock from pyproject.toml's exact pins
     with uv (hashes from PyPI only, no config files, no resolution of extra deps)."""
     lock_path, uv_platform, _, _, minor = TARGETS[target]
     lock_file = root / lock_path.relative_to(ROOT)
@@ -749,7 +751,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--work", type=Path, required=True)
     p = sub.add_parser("plan")
     p.add_argument("--field", choices=["mode", "identity", "notary", "why"])
-    sub.add_parser("lock")
+    lock = sub.add_parser("lock")
+    lock.add_argument("--target", choices=sorted(TARGETS))
     c = sub.add_parser("check-lock")
     c.add_argument("--target", choices=sorted(TARGETS), required=True)
     r = sub.add_parser("check-report")
@@ -768,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "sign":
         sign(a.app, a.identity or None, a.work)
     elif a.cmd == "lock":
-        for target in TARGETS:
+        for target in [a.target] if a.target else TARGETS:
             write_lock(target=target)
     elif a.cmd == "check-lock":
         pins = check_target_lock(a.target)

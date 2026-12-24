@@ -49,7 +49,9 @@ def test_a_start_menu_entry_runs_the_launcher():
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
-    (link,) = comp.findall(f"{W}Shortcut")
+    link, drive = comp.findall(f"{W}Shortcut")
+    assert drive.get("Name") == "Freefall (Drive)" and drive.get("Target") == "[INSTALLFOLDER]bin\\freefall-app.exe"
+    assert 'Id="FreefallDrive"' in WXS_TEXT.split("<?ifdef HasApp ?>")[1].split("<?endif?>")[0]
     assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
     assert link.get("WorkingDirectory") == "INSTALLFOLDER"
     key = comp.find(f"{W}RegistryValue")
@@ -154,10 +156,11 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
     assert "{\\rtf1\\ansi" in SCRIPT and ".Replace('{', '\\{').Replace('}', '\\}')" in SCRIPT
 
 
-def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the launchers.
+def test_the_launchers_use_cmd_and_drive_is_optional():
     copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
-    assert copied == ["clients\\target\\release\\freefall-windows.exe"]
+    assert copied == ["freefall-windows.exe"]
+    optional = SCRIPT.split('if (Test-Path -LiteralPath $App -PathType Leaf) {')[1].split("\n}")[0]
+    assert "Copy-Item -LiteralPath $App" in optional and '"HasApp=1"' in optional
     assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 

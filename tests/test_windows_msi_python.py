@@ -83,7 +83,8 @@ def test_every_signature_mismatch_is_listed_before_failing():
 
 
 def test_dependencies_install_from_the_windows_hash_lock():
-    assert "& $HostPython -I $LockTool check-lock --target windows" in SCRIPT
+    assert '$LockTarget = "windows"' in SCRIPT and '$LockTarget = "windows-arm64"' in SCRIPT
+    assert "& $HostPython -I $LockTool check-lock --target $LockTarget" in SCRIPT
     assert '$env:PIP_CONFIG_FILE = "nul"' in SCRIPT and 'Name -like "PIP_*"' in SCRIPT
     assert '"--no-deps"' in SCRIPT
     assert (
@@ -91,7 +92,7 @@ def test_dependencies_install_from_the_windows_hash_lock():
         in SCRIPT
     )
     assert "& $Pip @Common @Locked --target $SitePackages --report $Report" in SCRIPT
-    assert "check-report --target windows --report $Report" in SCRIPT
+    assert "check-report --target $LockTarget --report $Report" in SCRIPT
     assert "--no-build-isolation --no-index $Root" in SCRIPT
     # Nothing installs from an unhashed resolution any more.
     assert "--only-binary=:all: $Root" not in SCRIPT
@@ -138,6 +139,17 @@ def test_the_windows_lock_matches_the_pins_with_pywin32_and_without_mac_packages
     # The macOS lock is unchanged: pywin32 only applies on win32.
     assert "pywin32" not in dmg.parse_lock(dmg.LOCK.read_text())
     dmg.check_target_lock("macos")
+
+
+def test_arm64_lock_uses_the_native_target_and_windows_pins(dmg, monkeypatch):
+    lock, platform, _, _, minor = dmg.TARGETS["windows-arm64"]
+    assert lock.name == "brain-lock-windows-arm64.txt"
+    assert platform == "aarch64-pc-windows-msvc" and minor == "3.13"
+    assert dmg.target_pins("windows-arm64") == dmg.target_pins("windows")
+    written = []
+    monkeypatch.setattr(dmg, "write_lock", lambda target: written.append(target))
+    dmg.main(["lock", "--target", "windows-arm64"])
+    assert written == ["windows-arm64"]
 
 
 def test_markers_are_evaluated_strictly(dmg):

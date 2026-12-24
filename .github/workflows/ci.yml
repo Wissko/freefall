@@ -137,6 +137,53 @@ jobs:
             e2e --exact "$t" --test-threads=1 --nocapture
           done
 
+  windows-arm64:
+    name: windows-arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_TARGET: aarch64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+          architecture: arm64
+      - name: Rust toolchain (pinned)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup target add aarch64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
+      - name: Clippy and client tests (Windows)
+        run: |
+          python -m pip install --disable-pip-version-check -e ".[dev]"
+          FREEFALL_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          export FREEFALL_PYTHON
+          # The end to end step below needs it too.
+          echo "FREEFALL_PYTHON=$FREEFALL_PYTHON" >> "$GITHUB_ENV"
+          rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
+          rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml
+      - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
+        env:
+          FREEFALL_WINDOWS_E2E: "1"
+        # One process per test, as the client runs: win::init and win::backends
+        # once per process (src/lib.rs). Building them a second time in one
+        # process is not supported yet.
+        run: |
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          tests=$(e2e --list --format terse | sed -n 's/: test$//p')
+          [ -n "$tests" ] || { echo "no e2e tests listed"; exit 1; }
+          for t in $tests; do
+            echo "== $t"
+            e2e --exact "$t" --test-threads=1 --nocapture
+          done
+      - name: Build the release client
+        run: rustup run "$RUST_TOOLCHAIN" cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-windows --bin freefall-windows
+
   # The Linux client's real backends against a virtual display, and the
   # AppImage build (never uploaded). Linux only, so no make target.
   linux-e2e:
@@ -312,3 +359,46 @@ jobs:
           python -I scripts/ci/check_msi.py tables $msi[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+
+  msi-arm64:
+    name: msi-arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check for the ARM64 brain lock
+        id: lock
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath scripts/brain-lock-windows-arm64.txt -PathType Leaf) {
+            "ready=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "::notice::Skipping the ARM64 MSI until scripts/brain-lock-windows-arm64.txt is committed (make brain-lock-windows-arm64)."
+          }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        if: steps.lock.outputs.ready == 'true'
+        with:
+          python-version: "3.13"
+          architecture: arm64
+      - name: Rust toolchain (pinned)
+        if: steps.lock.outputs.ready == 'true'
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-pc-windows-msvc --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build the MSI
+        if: steps.lock.outputs.ready == 'true'
+        shell: pwsh
+        run: clients/windows/packaging/build-msi.ps1 -HostPython python -Arch arm64
+      - name: Install, check and remove the MSI
+        if: steps.lock.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-arm64.msi")
+          if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
+          # What the package ships: launchers, Start menu entry, PATH, setup pages.
+          python -I scripts/ci/check_msi.py tables $msi[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
+          clients/windows/packaging/check-msi.ps1 -Arch arm64 -Msi $msi[0].FullName

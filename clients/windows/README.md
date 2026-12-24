@@ -115,7 +115,8 @@ particular apps, Windows versions and display configurations.
 
 ## Packaging
 
-`packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
+`packaging/build-msi.ps1` uses WiX 5 to build `Freefall-<version>-x64.msi`
+by default or `Freefall-<version>-arm64.msi` with `-Arch arm64`. Both ship
 the release client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
 script), the brain and its dependencies next to it, `freefall-brain.cmd`
@@ -123,6 +124,11 @@ to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
 `bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
 folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `freefall-windows` both work by name in a new terminal (public #1105).
+
+To include the GUI, build `freefall-app.exe` first in
+`clients/target/<triple>/release/` for the same architecture. The x64 build
+also looks in `clients/target/release/`. The installer puts the app in `bin\`
+and adds **Freefall (Drive)** to the Start menu only when the app is present.
 
 - **Started by hand.** `freefall-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`
@@ -226,9 +232,9 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
 - **Hash-locked dependencies,** as the macOS DMG does: every dependency is an
   exact pin in `pyproject.toml` (with `pywin32`, mcp's Windows-only
   dependency, under a `sys_platform == 'win32'` marker), installed from
-  `scripts/brain-lock-windows.txt` (`python3 scripts/dmg_brain.py lock`
-  regenerates it with `uv pip compile --python-platform x86_64-pc-windows-msvc
-  --generate-hashes`) with `--require-hashes --no-deps`, wheels only, from
+  `scripts/brain-lock-windows.txt` on x64 or
+  `scripts/brain-lock-windows-arm64.txt` on ARM64. The build installs
+  with `--require-hashes --no-deps`, wheels only, from
   PyPI only, with `PIP_CONFIG_FILE` set to the null device and no `PIP_*`
   variable from the build machine. The build fails if the lock and the pins
   differ or if pip installed anything that is not an exact pin. The embeddable
@@ -259,9 +265,28 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   and the build fails if any staged file still names the checkout, the stage
   folder or the cargo home.
 
-It builds a file; it does not sign, upload or publish. The `msi` CI job runs it
-on every pull request, with Python 3.13 as the host.
+The build writes the MSI to `clients/windows/packaging/out/` without signing,
+uploading or publishing it. From the repository root, build x64 with a full
+x64 Python 3.13 on PATH, as in the `msi` CI job.
 
 ```
 pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
 ```
+
+For ARM64, generate and commit `scripts/brain-lock-windows-arm64.txt` once
+using `make brain-lock-windows-arm64` or
+`python3 scripts/dmg_brain.py lock --target windows-arm64`. This needs
+`uv` and access to PyPI. Until the lock exists, the `msi-arm64` job skips
+packaging and the local build stops before downloading anything.
+
+On Windows ARM64, point `-HostPython` at a full **native ARM64 Python 3.13**
+with pip so the brain gets ARM64 wheels. The build uses the ARM64
+embeddable Python 3.13.17 and the same signer checks as x64.
+
+```powershell
+rustup target add aarch64-pc-windows-msvc
+pwsh clients/windows/packaging/build-msi.ps1 -Arch arm64 -HostPython python
+```
+
+On a clean test machine, run the install and uninstall check as administrator
+with `pwsh clients/windows/packaging/check-msi.ps1 -Arch arm64 -Msi clients/windows/packaging/out/Freefall-0.3.0-arm64.msi`.

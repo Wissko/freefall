@@ -60,3 +60,49 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     )
     assert not stale.exists()
     assert (stage / "bin" / exe.name).read_bytes() == client
+
+
+@pytest.mark.skipif(sys.platform != "win32" and not shutil.which("pwsh"), reason="needs PowerShell")
+def test_arm64_stages_the_targeted_app_and_requires_its_lock(tmp_path):
+    script = tmp_path / SCRIPT
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(REPO / SCRIPT, script)
+    (tmp_path / CHECK_MSI).parent.mkdir(parents=True)
+    shutil.copyfile(REPO / CHECK_MSI, tmp_path / CHECK_MSI)
+    release = tmp_path / "clients/target/aarch64-pc-windows-msvc/release"
+    release.mkdir(parents=True)
+    for name in ("freefall-windows.exe", "freefall-app.exe"):
+        (release / name).write_bytes(pe(["KERNEL32.dll"]))
+    command = r"""
+    $ErrorActionPreference = 'Stop'
+    function cargo {
+        if ($args -notcontains '--target' -or $args -notcontains 'aarch64-pc-windows-msvc') { throw 'wrong target' }
+        $global:LASTEXITCODE = 0
+    }
+    function Test-HostPython {
+        if ($args -contains '-c') { $global:LASTEXITCODE = 0 }
+        else { python @args }
+    }
+    function Invoke-WebRequest($Uri) {
+        if ($Uri -notlike '*python-3.13.17-embed-arm64.zip') { throw 'wrong archive' }
+        throw 'stopped before download'
+    }
+    $script = '.\clients\windows\packaging\build-msi.ps1'
+    try { & $script -Arch arm64 -HostPython Test-HostPython }
+    catch { if ($_.Exception.Message -notlike 'Missing *brain-lock-windows-arm64.txt*') { throw } }
+    New-Item scripts/brain-lock-windows-arm64.txt -ItemType File | Out-Null
+    try { & $script -Arch arm64 -HostPython Test-HostPython }
+    catch {
+        if ($_.Exception.Message -ne 'stopped before download') { throw }
+        exit 0
+    }
+    exit 1
+    """
+    subprocess.run(
+        [shutil.which("pwsh") or "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
+    for exe in release.glob("*.exe"):
+        assert (script.parent / "out/stage/bin" / exe.name).read_bytes() == exe.read_bytes()

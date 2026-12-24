@@ -94,6 +94,22 @@ def test_a_complete_package_passes():
     assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "freefall.cmd"
 
 
+def test_drive_requires_both_the_app_and_its_start_menu_entry():
+    t = good()
+    app = {"File": "fApp", "Component_": "cExe", "FileName": "APP.EXE|freefall-app.exe"}
+    t["File"].append(app)
+    assert any("Freefall (Drive)" in p for p in check_msi.problems(t))
+    link = {"Directory_": "ProgramMenuFolder", "Name": "DRIVE|Freefall (Drive)", "Target": "[#fApp]"}
+    t["Shortcut"].append(link)
+    assert not check_msi.problems(t)
+    link["Target"] = "[INSTALLFOLDER]bin\\freefall-app.exe"
+    assert not check_msi.problems(t)
+    link["Target"] = "[#fExe]"
+    assert any("Freefall (Drive)" in p for p in check_msi.problems(t))
+    t["File"].remove(app)
+    assert any("no bin\\freefall-app.exe" in p for p in check_msi.problems(t))
+
+
 def test_the_v020_package_fails_on_every_missing_piece():
     found = "\n".join(check_msi.problems(v020()))
     for needle in (

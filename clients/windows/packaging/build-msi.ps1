@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build the Freefall MSI for Windows x64: the client and the bundled brain.
+  Build the Freefall MSI for Windows x64 or ARM64: the client and the bundled brain.
 
 .DESCRIPTION
   1. cargo build --locked --release of freefall-windows.
@@ -11,11 +11,11 @@
      python-build-standalone _asyncio.pyd and _overlapped.pyd were blocked).
      The build fails unless each one is validly signed by its exact expected
      signer (the PSF, or Microsoft for the two Visual C++ runtime DLLs).
-  3. The brain's dependencies from the hash lock scripts\brain-lock-windows.txt
+  3. The brain's dependencies from the architecture's Windows hash lock
      (--require-hashes --no-deps, wheels only, PyPI only, no pip config), then
      the brain built offline from this checkout, by a host Python of the same
      minor version (the embeddable one has no pip).
-  4. WiX Toolset 5 (pinned) builds out\Freefall-<version>-x64.msi.
+  4. WiX Toolset 5 (pinned) builds out\Freefall-<version>-<arch>.msi.
 
   It builds a file. It does not sign, upload or publish anything. It prints
   the shipped executables, DLLs and .pyd files that are not signed (the
@@ -27,14 +27,14 @@
 #>
 param(
   # python.org stopped Windows binaries for 3.13 after 3.13.17 (security-only
-  # releases are source only). Bump both values together: the SHA-256 is the
-  # one python.org lists for python-<version>-embed-amd64.zip.
+  # releases are source only). Bump the version and both archive hashes together.
   [ValidatePattern('^3\.\d+\.\d+$')] [string] $PythonVersion = "3.13.17",
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
   [string] $Version = "0.3.0",
-  [string] $WixVersion = "5.0.2"
+  [string] $WixVersion = "5.0.2",
+  [ValidateSet("x64", "arm64")] [string] $Arch = "x64"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +44,28 @@ $Here = $PSScriptRoot
 $Root = (Resolve-Path -LiteralPath (Join-Path $Here "..\..\..")).Path
 $Out = Join-Path $Here "out"
 $Stage = Join-Path $Out "stage"
+$Arch = $Arch.ToLowerInvariant()
+$TargetArgs = @()
+$Release = Join-Path $Root "clients\target\release"
+$LockTarget = "windows"
+$PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
+if ($Arch -eq "arm64") {
+  $TargetArgs = @("--target", "aarch64-pc-windows-msvc")
+  $Release = Join-Path $Root "clients\target\aarch64-pc-windows-msvc\release"
+  $LockTarget = "windows-arm64"
+  $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-arm64.zip"
+  if (-not $PSBoundParameters.ContainsKey("PythonSha256")) {
+    $PythonSha256 = "7B58787A047B400EDBFCB539AA3CDB4E2ED77BF0F22CAE42B7C01CEDD7DD6614"
+  }
+}
+$Lock = Join-Path $Root "scripts\brain-lock-$LockTarget.txt"
+if ($Arch -eq "arm64") {
+  if (-not (Test-Path -LiteralPath $Lock -PathType Leaf)) {
+    throw "Missing $Lock. Run make brain-lock-windows-arm64 with uv before building the ARM64 MSI."
+  }
+  & $HostPython -I -c "import sys, sysconfig; sys.exit(sys.version_info[:2] != (3, 13) or sysconfig.get_platform() != 'win-arm64')"
+  if ($LASTEXITCODE -ne 0) { throw "-HostPython must be native Windows ARM64 Python 3.13" }
+}
 
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
@@ -59,17 +81,30 @@ $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".c
 $PreviousRustFlags = $env:RUSTFLAGS
 try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
+  cargo build --locked --release @TargetArgs --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
-Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+Copy-Item -LiteralPath (Join-Path $Release "freefall-windows.exe") -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
+$App = Join-Path $Release "freefall-app.exe"
+if ($Arch -eq "x64") {
+  # Prefer the explicitly targeted app over an unqualified host build.
+  $HostApp = $App
+  $App = Join-Path $Root "clients\target\x86_64-pc-windows-msvc\release\freefall-app.exe"
+  if (-not (Test-Path -LiteralPath $App -PathType Leaf)) { $App = $HostApp }
+}
+$AppArgs = @()
+if (Test-Path -LiteralPath $App -PathType Leaf) {
+  Copy-Item -LiteralPath $App -Destination (Join-Path $Stage "bin")
+  & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-app.exe")
+  if ($LASTEXITCODE -ne 0) { throw "freefall-app.exe needs a Visual C++ runtime DLL (see above)" }
+  $AppArgs = @("-d", "HasApp=1")
+}
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
-$PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
 $Archive = Join-Path $Out "python-embed.zip"
 Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing
 $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash
@@ -83,7 +118,7 @@ function Get-FullDir([string] $Path) {
 $PyDirFull = Get-FullDir $PyDir
 Expand-Archive -LiteralPath $Archive -DestinationPath $PyDir
 $Python = Join-Path $PyDir "python.exe"
-if (-not (Test-Path -LiteralPath $Python)) { throw "the archive has no python.exe (use the embed-amd64 zip)" }
+if (-not (Test-Path -LiteralPath $Python)) { throw "the archive has no python.exe ($PythonUrl)" }
 # Every executable file python.org ships must carry a valid signature from an
 # exact, expected signer: that is what Smart App Control lets run. The two
 # Visual C++ runtime DLLs are Microsoft's; everything else is the Python
@@ -149,19 +184,18 @@ $HostMinor = (& $HostPython -c "import sys; print('%d.%d' % sys.version_info[:2]
 if ($LASTEXITCODE -ne 0) { throw "cannot run the host Python '$HostPython'" }
 if ($HostMinor -ne $Want) { throw "the host Python is $HostMinor; it must be $Want, like the embeddable Python" }
 # As the macOS DMG build does (scripts/dmg_brain.py): every dependency is an
-# exact pin in pyproject.toml, installed from scripts/brain-lock-windows.txt
+# exact pin in pyproject.toml, installed from the Windows lock for this target
 # with --require-hashes --no-deps from PyPI only, with no pip config file and
 # no PIP_* variable from this machine. The lock must match the pins, and pip's
 # report must hold exact pins only. The brain itself is then built offline
 # with the setuptools the lock installed into a throwaway build venv
 # (--no-build-isolation --no-index), so nothing unhashed is downloaded.
-$Lock = Join-Path $Root "scripts\brain-lock-windows.txt"
 $LockTool = Join-Path $Root "scripts\dmg_brain.py"
 Get-ChildItem env: | Where-Object { $_.Name -like "PIP_*" } | ForEach-Object { Remove-Item -LiteralPath "env:$($_.Name)" }
 $env:PIP_CONFIG_FILE = "nul"  # os.devnull on Windows: pip reads no config file
 $env:PIP_NO_INPUT = "1"
-& $HostPython -I $LockTool check-lock --target windows
-if ($LASTEXITCODE -ne 0) { throw "scripts\brain-lock-windows.txt does not match pyproject.toml" }
+& $HostPython -I $LockTool check-lock --target $LockTarget
+if ($LASTEXITCODE -ne 0) { throw "$Lock does not match pyproject.toml" }
 $BuildVenv = Join-Path $Out "build-venv"
 if (Test-Path -LiteralPath $BuildVenv) { Remove-Item -LiteralPath $BuildVenv -Recurse -Force }
 & $HostPython -I -m venv $BuildVenv
@@ -178,7 +212,7 @@ if ($LASTEXITCODE -ne 0) { throw "the locked wheels do not satisfy each other's 
 $Report = Join-Path $Out "pip-report.json"
 & $Pip @Common @Locked --target $SitePackages --report $Report
 if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels" }
-& $HostPython -I $LockTool check-report --target windows --report $Report
+& $HostPython -I $LockTool check-report --target $LockTarget --report $Report
 if ($LASTEXITCODE -ne 0) { throw "pip installed something that is not an exact pin" }
 & $Pip @Common --target $SitePackages --no-build-isolation --no-index $Root
 if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
@@ -292,7 +326,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
   if ($LASTEXITCODE -ne 0) { throw "cannot install WiX $WixVersion" }
 }
 $Wix = Join-Path $Tools "wix.exe"
-$Msi = Join-Path $Out "Freefall-$Version-x64.msi"
+$Msi = Join-Path $Out "Freefall-$Version-$Arch.msi"
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.
@@ -301,7 +335,7 @@ Push-Location -LiteralPath $Out
 try {
   & $Wix extension add $UiExt
   if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
-  & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
+  & $Wix build (Join-Path $Here "Freefall.wxs") -arch $Arch -ext $UiExt @AppArgs `
     -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 } finally {

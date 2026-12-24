@@ -135,6 +135,10 @@ test-lines-parity: venv
 test-clients: venv
 	FREEFALL_PYTHON=$(abspath $(PY)) cargo test --locked --manifest-path $(CLIENTS)
 
+.PHONY: brain-lock-windows-arm64
+brain-lock-windows-arm64:
+	python3 scripts/dmg_brain.py lock --target windows-arm64
+
 test-windows:
 	cargo test --locked --manifest-path $(CLIENTS) -p freefall-windows
 

@@ -14,6 +14,7 @@ what the sources say. It fails unless the package has:
   - the launchers, the client, the brain's python.exe and LICENSE.txt, at
     their paths under the install folder;
   - the Start menu entry "Freefall" running freefall.cmd;
+  - when present, bin\\freefall-app.exe and its "Freefall (Drive)" shortcut;
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
   - the upgrade code of every earlier release, so it upgrades in place.
@@ -193,24 +194,29 @@ def problems(tables: dict[str, Table]) -> list[str]:
     out = []
     paths = install_paths(tables)
     shipped = {p.lower(): key for key, p in paths.items()}
-    for want in REQUIRED_FILES:
+    shortcuts = {"Freefall": "freefall.cmd"}
+    required = REQUIRED_FILES
+    if any(_long(f["FileName"]).lower() == "freefall-app.exe" for f in tables.get("File", [])) or any(
+        _long(s.get("Name", "")) == "Freefall (Drive)" for s in tables.get("Shortcut", [])
+    ):
+        shortcuts["Freefall (Drive)"] = "bin\\freefall-app.exe"
+        required += ("bin\\freefall-app.exe",)
+    for want in required:
         if want.lower() not in shipped:
             out.append(f"File table: no {want} in the install folder")
 
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
-    else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
-        entry = [
-            s
-            for s in tables["Shortcut"]
-            if s.get("Directory_") == "ProgramMenuFolder"
-            and _long(s.get("Name", "")) == "Freefall"
+    for name, path in shortcuts.items():
+        launcher = shipped.get(path)
+        targets = {f"[installfolder]{path}"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        if not any(
+            s.get("Directory_") == "ProgramMenuFolder"
+            and _long(s.get("Name", "")) == name
             and s.get("Target", "").lower() in targets
-        ]
-        if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+            for s in tables.get("Shortcut", [])
+        ):
+            out.append(f"Shortcut table: no Start menu entry {name} running {path}")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
