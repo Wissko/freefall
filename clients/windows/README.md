@@ -167,36 +167,51 @@ fourth loss within 10 minutes.
 Confirmations: when the brain asks before a risky step (pressing Return, or
 typing text with spaces when nothing reports the focused field, for example),
 a small window at the top centre of the screen, just below the pill, says
-what the agent wants to do, with Allow and Deny, and Windows beeps once. A
-question that opens less than 3 s after another one closed does not open
-where that one was but lower, so a pointer still resting on the old Allow
-is not on the new one. The window writes out the control characters the
-step types, where they stand: a Tab as `\t`, a carriage return as `\r`,
-any other control character as `\u{XXXX}`, and a backslash typed before
-one of them as `\\`. Invisible characters (zero-width spaces, direction
-marks) are left out. A long step keeps its start and its end, with a
-"..." where its middle is cut. A bold line under the step says what does
-not show: how many characters the cut hides and, among them, how many line
-breaks and tabs, counted as the step types them (a `\n` or `\t` written in
-the step counts, even when the "..." splits it, `\\n` does not, and real
-line breaks and tabs count too), and how many invisible characters were
-left out, so it can show when nothing is cut ("Not shown: 2 invisible
-characters."). The step's own text may hold a "...", but it cannot write
-that line. Only your mouse click answers (Enter and Space do nothing), and
-no answer before the countdown ends (58 s at most, ending a little before
-the brain stops waiting, so an Allow the window takes is never too late) is
-a no. If an Allow still arrives too late, the status line says so.
+what the agent wants to do, with Allow and Deny, and Windows beeps once.
+Allow takes a click only once your pointer moved onto it after it appeared
+there: a click from a pointer that was already resting where Allow
+appeared, on the Allow of a question that just closed for example, is not
+taken. Windows beeps and a bold line says "Move the pointer onto Allow,
+then click it." A question that opens less than 3 s after another one
+closed also takes another slot, lower where the screen has room; the
+slots that do not fit all open at the bottom of the screen. A step that
+types shows its text in quotes, however the agent wrote it, with the
+command language's escapes: `\t` is a Tab, `\n` a Return and `\\` a
+backslash, so `type "C:\\temp"` types the path `C:\temp`, and
+`type "C:\temp"` types `C:`, a Tab, then `emp`. The window writes out the
+control characters the step types, where they stand: a Tab as `\t`, a
+carriage return as `\r`, any other control character as `\u{XXXX}`, and a
+backslash typed before one of them as `\\`. Invisible characters
+(zero-width spaces, direction marks) are left out. A long step keeps its
+start and its end, with a "..." where its middle is cut. A bold line under
+the step says what does not show: how many characters the cut hides and,
+among them, how many line breaks and tabs, counted as the step types them
+(a `\n` or `\t` written in the step counts, even when the "..." splits it,
+`\\n` does not, and real line breaks and tabs count too), and how many
+invisible characters were left out, so it can show when nothing is cut
+("Not shown: 2 invisible characters."). The step's own text may hold a
+"...", but it cannot write that line. Only your mouse click answers (Enter
+and Space do nothing), and no answer before the countdown ends (58 s at
+most, ending a little before the brain stops waiting, so an Allow the
+window takes is never too late) is a no. If an Allow still arrives too
+late, the status line says so.
 
 Allow counts only while the window that was in front when the question
 showed is still in front: the step acts on whatever window and selection
 are current when it runs, and a key has no point to check. If you switched
 windows meanwhile, a click on Allow is not taken: Windows beeps and a bold
 line names the program that was in front (its file name, never a window
-title). Click that window, then Allow, or click Deny. app.log notes it
-with the confirmation's id. A click inside that window can still change its
-selection or focus, so answer before you work there. Your input while a
-question waits is no takeover, and neither is moving the mouse to answer,
-or away right after.
+title). Bring it back with its taskbar button or Alt+Tab, not a click
+inside it, then click Allow, or click Deny: a click inside it could select
+another tab, row, file or field, and the step would act on that. A
+question that showed while no window was in front (the PC locked, or a UAC
+prompt on screen) is tied to the first window in front after it; a click
+on its Allow before then is not taken, and the bold line names the
+program in front now: click Allow again if the step is for it, or click
+Deny. app.log notes each of these with the confirmation's id. A click
+inside the window can still change its selection or focus, so answer
+before you work there. Your input while a question waits is no takeover,
+and neither is moving the mouse to answer, or away right after.
 
 While a question is on screen nothing is posted, and the agent holds
 nothing. Shift, Ctrl, Alt and Win that the agent holds go up before the
@@ -259,22 +274,23 @@ The app writes its steps and the session's events to
 `%USERPROFILE%\.freefall\app.log`, with times in UTC (over 1 MiB at start, the
 log moves to `app.log.1`). It never writes a frame, a typed text, a say line
 or what a confirmation asks, only the confirmation's id. When a click on
-Allow, Share or Resume is not taken, it names the program involved by its
-file name, never by a window title.
+Allow, Share or Resume is not taken, it says why, and names any program
+involved by its file name, never by a window title.
 
 Limits to know:
 
 - Another program running as you can still click Freefall's windows with
-  input it injects without Freefall's tag, and that click need not move the
-  pointer: one injected while your pointer rests on Allow counts. Such a
-  program can also draw over the screen, or bring a Freefall window forward
-  under your pointer. Freefall puts its windows back where they settled
-  when another program moves or resizes them, also when it does so without
-  asking Windows first (`SWP_NOSENDCHANGING`), and starts the half-second
-  settle again whenever one moves or comes forward; such a program can
-  still inject the click itself. The guards (tagged input refused, the
-  half-second settle, no answer by keyboard or by a message posted or sent
-  to the windows) keep the agent out, not every program on the PC.
+  input it injects without Freefall's tag: a click injected while your
+  pointer rests on an Allow you moved onto counts, and so does one after a
+  move it injects itself. Such a program can also draw over the screen, or
+  bring a Freefall window forward under your pointer. Freefall puts its
+  windows back where they settled when another program moves or resizes
+  them, also when it does so without asking Windows first
+  (`SWP_NOSENDCHANGING`), and starts the half-second settle again whenever
+  one moves or comes forward; such a program can still inject the click
+  itself. The guards (tagged input refused, the half-second settle, Allow
+  only after a move onto it, no answer by keyboard or by a message posted
+  or sent to the windows) keep the agent out, not every program on the PC.
 - Allow, Share and Resume take no click while a see-through window of
   another program lies over the button: one that a click can pass through
   (click-through, colour-keyed, or transparent pixel by pixel). Ordinary

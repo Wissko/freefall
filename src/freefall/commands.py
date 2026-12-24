@@ -185,11 +185,25 @@ def element_text(cmd: "Command") -> str:
     return element_describe(el) if el else ""
 
 
+def shown_line(cmd: "Command") -> str:
+    """The line as a confirmation shows it. A plain `type` line shows its
+    text quoted (`quote`), however the model wrote it, as `type #N` lines
+    do: inside the quotes `\\t` is always a Tab and `\\n` a Return, and a
+    backslash the line types always shows doubled. As written, unquoted,
+    `type C:\\temp` types a backslash and a t, and would read the same as a
+    real Tab, which the Windows window writes as `\\t`. Any other line as
+    written."""
+    if cmd.verb == "type":
+        return f"type {quote(cmd.args['text'])}"
+    return cmd.raw
+
+
 def describe_command(cmd: "Command") -> str:
-    """The line plus what an element id stands for, for the confirmation pill
-    and logs: `press #12 (button "Send")`."""
+    """The line (`shown_line`) plus what an element id stands for, for the
+    confirmation pill and logs: `press #12 (button "Send")`."""
     what = element_text(cmd)
-    return f"{cmd.raw} ({what})" if what else cmd.raw
+    line = shown_line(cmd)
+    return f"{line} ({what})" if what else line
 
 
 @dataclass

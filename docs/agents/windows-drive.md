@@ -17,11 +17,17 @@ cannot hide them, or the user set `FREEFALL_SHOW_WINDOWS_IN_CAPTURE=1` to
 see them over screen sharing or remote desktop.
 
 A small Freefall window at the top centre of the screen asks you, with a
-beep, to **Allow** or **Deny** individual steps. Click to answer. Without an
-answer within its countdown (58 seconds at most) the step is denied.
-**Allow** works only while the window that was in front when the question
-appeared is still in front. If you switched windows, click that window
-first (the question names its program), then **Allow**, or click **Deny**.
+beep, to **Allow** or **Deny** individual steps. Move the pointer onto
+**Allow** and click to answer: a click from a pointer that was already
+resting there when the window appeared is not taken. Without an answer
+within its countdown (58 seconds at most) the step is denied. **Allow**
+works only while the window that was in front when the question appeared
+is still in front; a question that appeared while no window was in front
+(the PC locked, for example) is tied to the first window in front after
+it. If you switched windows, a click on **Allow** is not taken and the
+question then names that window's program: bring it back with its taskbar
+button or Alt+Tab, not a click inside it, then click **Allow**, or click
+**Deny**.
 Shift, Ctrl, Alt and Win that the agent holds go up while the window waits
 and go down again just before a step you allow. A step that asks while the
 agent holds any other key is denied at once. Press Esc twice or click
@@ -137,7 +143,10 @@ These timings came from a Windows 11 ARM64 desktop at 200% scaling.
   Write them that way: a raw Tab or other control character shows written
   out in the user's confirmation (`\t`, `\u{XXXX}`). Use
   `type "C:/temp/notes"` or `type "C:\\temp\\notes"`. JSON needs a second
-  round of escaping for backslashes.
+  round of escaping for backslashes. The user's confirmation always shows a
+  `type` line's text quoted with these escapes, however the line was
+  written: an unquoted `type C:\temp` (a backslash and a t) shows as
+  `type "C:\\temp"`.
 - Across a line that may ask for confirmation, hold only Shift, Ctrl, Alt
   or Win. Release any other held key first (for example `release return`),
   or that step is denied without asking: after the user's **Allow**,
@@ -150,8 +159,10 @@ These timings came from a Windows 11 ARM64 desktop at 200% scaling.
   first, or ask the user to do that step.
 - The user's **Allow** counts only while the window that was in front when
   the step asked is still in front, since the step acts on whatever is in
-  front when it runs. If the user switched windows meanwhile, their
-  **Allow** is not taken until they bring that window back.
+  front when it runs. A step that asked while no window was in front (the
+  PC locked) is tied to the first window in front after it. If the user
+  switched windows meanwhile, their **Allow** is not taken until they bring
+  that window back.
 
 The `freefall_act` tool description gives the same rules for held keys and
 administrator windows.
@@ -217,8 +228,18 @@ is using. Call `freefall_stop` to cancel the task and pending commands.
   other than Shift, Ctrl, Alt or Win.
 - "The window in front changed since this question (it was X.exe)" in a
   confirmation means the step would go to another window than the one in
-  front when it asked. Bring that window back and click **Allow**, or click
-  **Deny**.
+  front when it asked. Bring that window back with its taskbar button or
+  Alt+Tab, not a click inside it (that click could select another tab, row
+  or file), then click **Allow**, or click **Deny**.
+- "This question opened while no window was in front. The step will act on
+  X.exe" means the question appeared while the PC was locked or a UAC
+  prompt was on screen, and is now tied to that program's window, in front
+  now. Click **Allow** again if the step is for it, or click **Deny**.
+- "Allow was not taken: the pointer has not moved onto it since it
+  appeared there" means the pointer was already resting where **Allow**
+  appeared, for example on the **Allow** of a question that had just
+  closed. Read the question, move the pointer onto **Allow** and click it,
+  or click **Deny**.
 - "Allow was not taken: a see-through window of X.exe stays over it" (or
   Allow Drive, Share or Resume) means an overlay of that program, such as a
   screen-sharing toolbar or a pointer highlighter, keeps itself above

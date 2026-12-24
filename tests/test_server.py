@@ -19,7 +19,8 @@ from freefall.providers.fake import FakeProvider
 from freefall.server import Hub
 from freefall.server.session import HEADER, Session
 from freefall.server.dispatch import WireGate, stale
-from freefall.commands import parse_line
+from freefall.commands import describe_command, parse_line
+from freefall.safety.gate import Verdict
 
 # Use a shortcut that triggers the real platform's confirmation rule.
 # A Mac delete shortcut the gate always asks about; the tests using it run as a
@@ -266,6 +267,48 @@ def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
         assert verdict.action == "deny" and "not confirmed" in verdict.reason
     finally:
         s.tasks.close()
+
+
+def test_a_typed_tab_and_a_typed_backslash_never_read_the_same_in_a_confirmation():
+    # cx3-5: unquoted, `type C:\temp folder` types a backslash and a t. With
+    # a real Tab in their place it presses Tab, and the space after it
+    # presses whatever took the focus. Shown as written, both read the same
+    # once the Windows window writes the Tab as \t. Quoted, \t is a Tab and
+    # a typed backslash shows doubled.
+    tab, path = parse_line("type C:\temp folder"), parse_line("type C:\\temp folder")
+    assert (tab.args["text"], path.args["text"]) == ("C:\temp folder", "C:\\temp folder")
+    assert describe_command(tab) == 'type "C:\\temp folder"'
+    assert describe_command(path) == 'type "C:\\\\temp folder"'
+    assert describe_command(parse_line("write 'it\\'s'")) == 'type "it\'s"'
+    assert describe_command(parse_line('type "a\\tb"')) == describe_command(parse_line("type a\tb"))
+    s = Session(Config(decider="fake"))
+    try:
+        s.cmd_id = "c_test"
+        gate = WireGate(s, FakeDecider({"risk": 0}))
+        asked = []
+
+        async def label(value):
+            pass
+
+        async def request(key, kind, timeout, **data):
+            asked.append(data["summary"])
+            return False
+
+        s.label, s.request = label, request
+        unknown = Verdict("confirm", "the focused element is unknown")
+        for cmd in (tab, path):
+            assert asyncio.run(gate.ask(cmd, unknown)) is False
+        gate.held.add("shift")
+        asyncio.run(gate.ask(path, Verdict("confirm", 'target is textfield "Name"')))
+        asyncio.run(gate.ask(path, Verdict("confirm", "risk 0.90 >= 0.5")))
+    finally:
+        s.tasks.close()
+    assert asked == [
+        'type "C:\\temp folder" (the focused element is unknown)',
+        'type "C:\\\\temp folder" (the focused element is unknown)',
+        'type "C:\\\\temp folder" (textfield "Name") (held: shift)',
+        'type "C:\\\\temp folder" (held: shift)',
+    ]
 
 
 def test_region_freshness():

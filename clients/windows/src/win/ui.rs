@@ -40,22 +40,30 @@
 //!   counts: no window of Freefall's can rise above it, and Windows grants
 //!   UIAccess only to a signed program installed in a protected folder;
 //! - Allow answers a confirmation only while the window that was in front
-//!   as it was asked still is: the approved step acts on whatever is in
-//!   front when it runs ([`front_unchanged`]);
-//! - a confirmation never opens in a slot another one left less than
-//!   three seconds before ([`free_slot`]): the pointer may still rest on
-//!   the old Allow there.
+//!   as it was asked still is, or, for a question asked while no window
+//!   was in front, the first one in front since ([`late_front`]): the
+//!   approved step acts on whatever is in front when it runs
+//!   ([`front_unchanged`]);
+//! - Allow takes a click only once the user's pointer moved onto it since
+//!   it appeared where it is ([`Aim`]): a question that opens, or moves,
+//!   under a pointer that rests there takes no click that did not move
+//!   first, whatever slot it is in (the slots that do not fit all open at
+//!   the bottom of the screen, Allow on the same pixels). A question also
+//!   skips the slots others left less than three seconds before
+//!   ([`free_slot`]), which keeps it off a resting pointer where the
+//!   screen has room.
 //!
 //! The limits left: another program running as the user can inject real
-//! input with SendInput, without Freefall's tag, and that input need not
-//! move the pointer: a click injected where the pointer already rests on
-//! Allow counts. Freefall cannot tell it apart from the input a
-//! remote-control tool such as AnyDesk injects, whose clicks must count as
-//! the user's. Such a program can also cover the rest of the screen, or
-//! bring a Freefall window forward under a pointer that rests there (its
-//! half second then starts again). Freefall puts its windows back where
-//! they settled, but such a program can still inject the click itself.
-//! The guards keep the agent's own input out, not every program on the PC.
+//! input with SendInput, without Freefall's tag: a click injected where
+//! the pointer rests on an Allow the user moved onto counts, and so does
+//! one after a move it injects itself. Freefall cannot tell it apart from
+//! the input a remote-control tool such as AnyDesk injects, whose clicks
+//! must count as the user's. Such a program can also cover the rest of
+//! the screen, or bring a Freefall window forward under a pointer that
+//! rests there (its half second then starts again). Freefall puts its
+//! windows back where they settled, but such a program can still inject
+//! the click itself. The guards keep the agent's own input out, not every
+//! program on the PC.
 //!
 //! Closing a window is always the safe answer: Cancel, Deny or Quit.
 //! Window procedures only queue what happened ([`Event`]); the loop that
@@ -95,20 +103,20 @@ use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_UNAVAILABLE, 
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, BM_SETSTATE, BN_CLICKED, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassInfoW, GetClientRect,
-    GetDlgCtrlID, GetForegroundWindow, GetLayeredWindowAttributes, GetMessageExtraInfo, GetMessageW, GetParent,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HMENU,
-    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, InSendMessage, IsIconic, IsWindow, IsWindowVisible,
-    KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MB_ICONERROR,
-    MB_ICONEXCLAMATION, MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW, PostQuitMessage, RegisterClassW, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_MOVE, SC_SIZE, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SYSCOMMAND,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    GetCursorPos, GetDlgCtrlID, GetForegroundWindow, GetLayeredWindowAttributes, GetMessageExtraInfo, GetMessagePos,
+    GetMessageW, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HMENU, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, InSendMessage, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    MB_ICONERROR, MB_ICONEXCLAMATION, MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW, PostQuitMessage, RegisterClassW,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_SIZE, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WINDOWPOS, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFONT,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -800,9 +808,11 @@ const SLOT_REST: Duration = Duration::from_secs(3);
 /// left in the [`SLOT_REST`] before `now` (`freed`: slots and when each was
 /// last freed). Slot 0 is just below the pill. Open windows keep their
 /// place, so nothing moves under the user's pointer, and a question that
-/// opens right after another one closed opens lower, not under a pointer
-/// that may still rest on the old Allow (an agent can close its own
-/// question and ask again at once).
+/// opens right after another one closed takes another slot, lower, away
+/// from a pointer that may still rest on the old Allow (an agent can close
+/// its own question and ask again at once). The slots that do not fit all
+/// open at the bottom of the screen ([`confirm_origin`]), Allow on the same
+/// pixels: there, only [`Aim`] keeps a resting pointer from answering.
 fn free_slot(used: &[usize], freed: &[(usize, Instant)], now: Instant) -> usize {
     let resting = |slot: usize| {
         freed
@@ -824,6 +834,88 @@ fn confirm_origin(work: RECT, size: (i32, i32), first: i32, step: i32, slot: usi
     let down = step.saturating_mul(i32::try_from(slot).unwrap_or(i32::MAX));
     let y = first.saturating_add(down).min(work.bottom - height).max(work.top);
     (x, y)
+}
+
+/// Whether the user's pointer moved onto a confirmation's Allow since
+/// Allow appeared where it is. A click on Allow counts only once it did: a
+/// question that opens, or moves, under a pointer that rests there takes
+/// no click aimed at what was there before, such as the Allow of a question
+/// the agent closed itself (freefall_stop) a moment before. A slot of its
+/// own is not enough: the slots that do not fit the screen all open at its
+/// bottom, Allow on the same pixels ([`free_slot`]). Windows sends a move
+/// as a window appears under a pointer that rests, but from the point where
+/// it rests: no move from there counts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Aim {
+    /// Allow's place on the screen when `rest` was read.
+    allow: RECT,
+    /// Where the pointer rested then; None when Windows would not say (a
+    /// locked PC): the first move seen on Allow stands in for it.
+    rest: Option<POINT>,
+    /// The pointer moved on Allow, away from `rest`, since.
+    moved: bool,
+}
+
+impl Aim {
+    /// Allow appeared at `allow` (screen pixels), the pointer at `rest`.
+    fn new(allow: RECT, rest: Option<POINT>) -> Aim {
+        Aim {
+            allow,
+            rest,
+            moved: false,
+        }
+    }
+
+    /// The window moved, resized, showed or came forward, and Allow is at
+    /// `allow` now. When Allow moved, the pointer must move onto it again,
+    /// from where it rests now (`rest`, read only then). When it did not
+    /// (the window came forward, or grew upward at the bottom of the
+    /// screen), a move the user made onto it still counts.
+    fn placed(&mut self, allow: RECT, rest: impl FnOnce() -> Option<POINT>) {
+        if allow != self.allow {
+            *self = Aim::new(allow, rest());
+        }
+    }
+
+    /// The user's pointer moved on Allow, to `at` (screen pixels).
+    fn pointer(&mut self, at: POINT) {
+        match self.rest {
+            None => self.rest = Some(at),
+            Some(rest) => self.moved |= rest != at,
+        }
+    }
+}
+
+/// What a click on Allow by a pointer that did not move onto it says
+/// ([`Aim`]).
+const AIM_FIRST: &str = "Allow was not taken: the pointer has not moved onto it since it appeared there. Move the \
+     pointer onto Allow, then click it.";
+
+/// The point GetMessagePos gives (screen pixels): x in the low word, y in
+/// the high word, each signed (a screen left of or above the main one).
+fn message_point(pos: u32) -> POINT {
+    POINT {
+        x: i32::from(pos as u16 as i16),
+        y: i32::from((pos >> 16) as u16 as i16),
+    }
+}
+
+/// Where the pointer is now (screen pixels); None when Windows will not
+/// say (a desktop that does not take input, as while the PC is locked).
+fn cursor_now() -> Option<POINT> {
+    let mut at = POINT::default();
+    // SAFETY: a plain query; `at` outlives the call.
+    unsafe { GetCursorPos(&mut at) }.ok().map(|()| at)
+}
+
+/// Where `hwnd` is on the screen (pixels); empty when Windows will not say.
+fn screen_rect(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    // SAFETY: a plain query on our own window or control.
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+    }
+    rect
 }
 
 /// `dips` device-independent pixels (1/96 inch) at `dpi`, rounded.
@@ -892,6 +984,9 @@ enum Event {
     /// The window moved, resized, showed or came forward: its half second
     /// starts again from `at`.
     Moved { window: HWND, at: Instant },
+    /// The user's pointer moved on the window's Allow, to `at` (screen
+    /// pixels): real input, not the agent's ([`pointer_on`]).
+    Pointer { window: HWND, at: POINT },
     /// The displays changed: Freefall puts the window back in its place
     /// (nobody else may move it).
     Display(HWND),
@@ -1966,7 +2061,8 @@ fn paint_pill(hwnd: HWND) {
 /// (which UI Automation's Invoke and other programs send) and a mouse
 /// message posted to the button or sent from another thread. Whether a
 /// window of another program lies over the button is noted at the press
-/// and at the release ([`covered`]).
+/// and at the release ([`covered`]), and the pointer's moves on an Allow
+/// button go to its window ([`pointer_on`]).
 extern "system" fn quiet_button_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: messages to our own button, on its thread.
     unsafe {
@@ -1998,10 +2094,38 @@ extern "system" fn quiet_button_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 pushed(hwnd, false);
                 LRESULT(0)
             }
-            _ => match BUTTON_PROC.get().copied().flatten() {
-                Some(proc) => CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam),
-                None => DefWindowProcW(hwnd, msg, wparam, lparam),
-            },
+            _ => {
+                if msg == WM_MOUSEMOVE {
+                    pointer_on(hwnd);
+                }
+                match BUTTON_PROC.get().copied().flatten() {
+                    Some(proc) => CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam),
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+        }
+    }
+}
+
+/// The pointer moved on `button`, not pressed (WM_MOUSEMOVE). On an Allow
+/// button, its window hears where to ([`Event::Pointer`], [`Aim`]). Only
+/// real input counts ([`real_mouse_input`]), and never the agent's own
+/// (EVENT_TAG): a move another program posts or sends moves nothing.
+fn pointer_on(button: HWND) {
+    // SAFETY: plain queries about our own button and the message this
+    // thread is handling.
+    unsafe {
+        if GetDlgCtrlID(button) != i32::from(ID_ALLOW)
+            || !real_mouse_input()
+            || GetMessageExtraInfo().0 as usize == EVENT_TAG as usize
+        {
+            return;
+        }
+        if let Ok(window) = GetParent(button) {
+            push(Event::Pointer {
+                window,
+                at: message_point(GetMessagePos()),
+            });
         }
     }
 }
@@ -2739,6 +2863,9 @@ struct ConfirmWindow {
     refusal_text: String,
     /// A covered click on Allow raised the window already ([`stays_over`]).
     raised: bool,
+    /// Whether the user's pointer moved onto Allow since it appeared where
+    /// it is: a click on Allow counts only then.
+    aim: Aim,
     deadline: Instant,
     /// The whole summary as it may show ([`summary_text`]), fitted again
     /// when the DPI changes.
@@ -2753,7 +2880,20 @@ struct ConfirmWindow {
 }
 
 impl ConfirmWindow {
+    /// The question on screen in its slot, with one beep.
     fn open(id: String, summary: &str, slot: usize, deadline: Instant) -> Result<ConfirmWindow, String> {
+        let mut confirm = ConfirmWindow::new(id, summary, slot, deadline)?;
+        confirm.show();
+        // Once, as it opens: a question waits at the top of the screen.
+        // SAFETY: asks Windows to play its exclamation sound; returns at once.
+        unsafe {
+            let _ = MessageBeep(MB_ICONEXCLAMATION);
+        }
+        Ok(confirm)
+    }
+
+    /// The question's window laid out in its slot, not shown yet.
+    fn new(id: String, summary: &str, slot: usize, deadline: Instant) -> Result<ConfirmWindow, String> {
         // Up before the window can show; dropped last on an error below.
         let prompt = PromptGuard::open();
         let window = Window::new(
@@ -2779,17 +2919,12 @@ impl ConfirmWindow {
             refusal: window.child(w!("STATIC"), "", SS_NOPREFIX | SS_EDITCONTROL, 0)?,
             refusal_text: String::new(),
             raised: false,
+            aim: Aim::new(RECT::default(), None),
             deadline,
             summary_text,
             window,
         };
         confirm.layout();
-        confirm.show();
-        // Once, as it opens: a question waits at the top of the screen.
-        // SAFETY: asks Windows to play its exclamation sound; returns at once.
-        unsafe {
-            let _ = MessageBeep(MB_ICONEXCLAMATION);
-        }
         Ok(confirm)
     }
 
@@ -2871,6 +3006,8 @@ impl ConfirmWindow {
         });
     }
 
+    /// On screen, on top, without the focus. A click on Allow counts once
+    /// the pointer moved onto it from where it rests now ([`Aim`]).
     fn show(&mut self) {
         // SAFETY: our own window: on top, shown without taking the focus.
         own(|| unsafe {
@@ -2885,6 +3022,17 @@ impl ConfirmWindow {
             );
         });
         self.window.shown = Instant::now();
+        self.aim = Aim::new(screen_rect(self.allow), cursor_now());
+    }
+
+    /// A [`Event::Moved`]: for this window, its half second starts again,
+    /// and when Allow moved, the pointer must move onto it again
+    /// ([`Aim::placed`]).
+    fn moved(&mut self, window: HWND, at: Instant) {
+        self.window.moved(window, at);
+        if window == self.window.hwnd {
+            self.aim.placed(screen_rect(self.allow), cursor_now);
+        }
     }
 
     fn show_countdown(&self, left_s: f64) {
@@ -2970,29 +3118,78 @@ fn front_now() -> Option<Front> {
     })
 }
 
-/// Whether Allow may answer a question asked while `asked` was the root of
-/// the window in front, now that `now` is. The approved step acts on what
-/// is in front when it runs (a key has no point to check), so after a
-/// window switch while the question waited it would act on another window.
-/// Always when no window was in front as it was asked.
+/// Whether Allow may answer a question tied to `asked`, the root of the
+/// window in front as it was asked ([`late_front`]), now that `now` is. The
+/// approved step acts on what is in front when it runs (a key has no point
+/// to check), so after a window switch while the question waited it would
+/// act on another window. None for `asked`: no window has been in front
+/// since the question was asked, and none is now ([`allow_click`] ties the
+/// question first when one is).
 fn front_unchanged(asked: Option<HWND>, now: Option<HWND>) -> bool {
     asked.is_none_or(|asked| now == Some(asked))
 }
 
+/// The window a question is tied to: the one in front as it was asked
+/// (`asked`), else the first one in front since (`now`, read only then).
+/// Windows names none while the PC is locked or a UAC prompt holds the
+/// screen, and for a moment while windows switch: a question asked then is
+/// tied as soon as a window is in front, never left free.
+fn late_front(asked: Option<Front>, now: impl FnOnce() -> Option<Front>) -> Option<Front> {
+    asked.or_else(now)
+}
+
+/// What a click on Allow does once the pointer moved onto it and no
+/// window of another program covered it ([`StatusUi::allow`]).
+#[derive(Debug, PartialEq)]
+enum AllowClick {
+    /// The answer.
+    Yes,
+    /// Not taken: the window in front changed since the question.
+    Changed,
+    /// Not taken: the question opened while no window was in front, and is
+    /// tied from now on to this one, in front now, which it names.
+    Tied(Front),
+}
+
+/// [`AllowClick`] for a question tied to `asked` ([`late_front`]) while
+/// `now` is in front.
+fn allow_click(asked: Option<&Front>, now: Option<Front>) -> AllowClick {
+    match (asked, now) {
+        (None, Some(now)) => AllowClick::Tied(now),
+        (asked, now) if front_unchanged(asked.map(|f| f.root), now.as_ref().map(|f| f.root)) => AllowClick::Yes,
+        _ => AllowClick::Changed,
+    }
+}
+
 /// What a confirmation says when Allow was not taken because the window in
 /// front changed since the question: `exe` names the program that was in
-/// front then ("" when Windows would not say).
+/// front then ("" when Windows would not say). A click inside that window
+/// would bring it back, but could also change what the step acts on (a
+/// tab, a selection, a field), so the window says how to bring it back
+/// without one.
 fn front_changed_text(exe: &str) -> String {
     if exe.is_empty() {
-        "The window in front changed since this question. Click the window that was in front, then Allow, or click \
-         Deny."
+        "The window in front changed since this question. Bring back the window that was in front with its taskbar \
+         button or Alt+Tab, not a click inside it, then click Allow, or click Deny."
             .to_string()
     } else {
         format!(
-            "The window in front changed since this question (it was {exe}). Click that window, then Allow, or click \
-             Deny."
+            "The window in front changed since this question (it was {exe}). Bring it back with its taskbar button \
+             or Alt+Tab, not a click inside it, then click Allow, or click Deny."
         )
     }
+}
+
+/// What a confirmation says when Allow was not taken because the question
+/// opened while no window was in front, and is tied now to the window in
+/// front ([`AllowClick::Tied`]): `exe` names its program ("" when Windows
+/// would not say).
+fn late_front_text(exe: &str) -> String {
+    let window = if exe.is_empty() { "the window in front now" } else { exe };
+    format!(
+        "This question opened while no window was in front. The step will act on {window}: click Allow again if \
+         that is right, or click Deny."
+    )
 }
 
 /// The file name of the program `pid` runs ([`file_name`]); "" when Windows
@@ -3022,8 +3219,11 @@ fn consent_activation(hit: u16) -> Option<LRESULT> {
     (u32::from(hit) == HTCLIENT).then_some(LRESULT(MA_NOACTIVATE as isize))
 }
 
-/// Windows' exclamation sound: a click was not taken.
+/// Windows' exclamation sound: a click was not taken. Silent in tests.
 fn beep() {
+    if cfg!(test) {
+        return;
+    }
     // SAFETY: asks Windows to play its exclamation sound; returns at once.
     unsafe {
         let _ = MessageBeep(MB_ICONEXCLAMATION);
@@ -3134,7 +3334,12 @@ impl StatusUi {
                 Event::Moved { window, at } => {
                     self.status.window.moved(window, at);
                     for confirm in &mut self.confirms {
-                        confirm.window.moved(window, at);
+                        confirm.moved(window, at);
+                    }
+                }
+                Event::Pointer { window, at } => {
+                    if let Some(confirm) = self.confirms.iter_mut().find(|c| c.window.hwnd == window) {
+                        confirm.aim.pointer(at);
                     }
                 }
                 Event::Close(window) => self.close(window),
@@ -3158,7 +3363,7 @@ impl StatusUi {
                 return;
             }
         }
-        self.count_down();
+        self.count_down(front_now);
     }
 
     fn update(&mut self, update: UiUpdate) {
@@ -3199,13 +3404,15 @@ impl StatusUi {
         }
     }
 
-    /// A click on a button. Allow and Resume take none that a see-through
-    /// window of another program covered ([`covered`]): that window could
-    /// show other words over them. Freefall's window comes forward instead,
-    /// and the next click counts, or the window names the program whose
-    /// window stays over the button. Allow also takes none once the window
-    /// in front changed since its question ([`StatusUi::allow`]). Stop, Quit
-    /// and Deny always count: they are safe.
+    /// A click on a button. Allow takes none by a pointer that did not move
+    /// onto it since it appeared where it is ([`Aim`]). Allow and Resume
+    /// take none that a see-through window of another program covered
+    /// ([`covered`]): that window could show other words over them.
+    /// Freefall's window comes forward instead, and the next click counts,
+    /// or the window names the program whose window stays over the button.
+    /// Allow also takes none once the window in front changed since its
+    /// question ([`StatusUi::allow`]). Stop, Quit and Deny always count:
+    /// they are safe.
     fn click(&mut self, window: HWND, id: u16, extra: usize, at: Instant, covered: bool) {
         if window == self.status.window.hwnd {
             if accept_click(extra, ms_between(self.status.window.shown, at)) {
@@ -3221,8 +3428,9 @@ impl StatusUi {
             && accept_click(extra, ms_between(self.confirms[index].window.shown, at))
         {
             match id {
+                ID_ALLOW if !self.confirms[index].aim.moved => self.unaimed_allow(index),
                 ID_ALLOW if covered => self.covered_allow(index),
-                ID_ALLOW => self.allow(index),
+                ID_ALLOW => self.allow(index, front_now()),
                 ID_REFUSE => self.settle(index, false),
                 _ => {}
             }
@@ -3266,20 +3474,38 @@ impl StatusUi {
         confirm.raised = true;
     }
 
-    /// A click on Allow that nothing covered: the answer, unless the window
-    /// in front changed since the question was asked ([`front_unchanged`]).
-    /// Then Windows beeps, and the confirmation names the program that was
-    /// in front (its file name, never a window title), and so does app.log:
-    /// the user brings that window back and clicks Allow, or clicks Deny.
-    fn allow(&mut self, index: usize) {
-        let asked = self.confirms[index].front.as_ref().map(|front| front.root);
-        if front_unchanged(asked, front_root()) {
+    /// A click on Allow by a pointer that did not move onto it since it
+    /// appeared where it is ([`Aim`]): no answer. Windows beeps and the
+    /// confirmation says to move the pointer onto Allow first, and so does
+    /// app.log.
+    fn unaimed_allow(&mut self, index: usize) {
+        beep();
+        let confirm = &mut self.confirms[index];
+        log_line(&format!("confirmation {}: {AIM_FIRST}", confirm.id));
+        confirm.refuse(AIM_FIRST.to_string());
+    }
+
+    /// A click on Allow that the pointer moved onto and nothing covered,
+    /// while `now` is in front: the answer, unless the window in front
+    /// changed since the question was asked ([`allow_click`]). Then Windows
+    /// beeps, and the confirmation names the program that was in front (its
+    /// file name, never a window title), and so does app.log: the user
+    /// brings that window back and clicks Allow, or clicks Deny. A question
+    /// asked while no window was in front, and not tied to one yet, is tied
+    /// now to `now`, which the confirmation names: the next click on Allow
+    /// counts.
+    fn allow(&mut self, index: usize, now: Option<Front>) {
+        let click = allow_click(self.confirms[index].front.as_ref(), now);
+        if click == AllowClick::Yes {
             self.settle(index, true);
             return;
         }
-        beep();
         let confirm = &mut self.confirms[index];
-        let why = front_changed_text(confirm.front.as_ref().map_or("", |front| front.exe.as_str()));
+        let why = match click {
+            AllowClick::Tied(now) => late_front_text(&confirm.front.insert(now).exe),
+            _ => front_changed_text(confirm.front.as_ref().map_or("", |front| front.exe.as_str())),
+        };
+        beep();
         log_line(&format!("confirmation {}: {why}", confirm.id));
         confirm.refuse(why);
     }
@@ -3429,8 +3655,10 @@ impl StatusUi {
     /// Closes what timed out and updates the rest. A window whose time is up
     /// sends nothing: no answer is no answer, and the session, whose own
     /// time runs a little longer, closes the question as timed out (the
-    /// question still holds the input back until then).
-    fn count_down(&mut self) {
+    /// question still holds the input back until then). A question asked
+    /// while no window was in front is tied to the first one in front since
+    /// (`front` reads it, [`late_front`]).
+    fn count_down(&mut self, front: impl Fn() -> Option<Front>) {
         let now = Instant::now();
         let mut index = 0;
         while index < self.confirms.len() {
@@ -3438,7 +3666,9 @@ impl StatusUi {
             if left.is_zero() {
                 drop(self.take_confirm(index));
             } else {
-                self.confirms[index].show_countdown(left.as_secs_f64());
+                let confirm = &mut self.confirms[index];
+                confirm.front = late_front(confirm.front.take(), &front);
+                confirm.show_countdown(left.as_secs_f64());
                 index += 1;
             }
         }
@@ -3912,6 +4142,28 @@ mod tests {
         );
         let notice = cut_notice(&cut, 0).unwrap();
         assert!(notice.ends_with(" characters, 3 tabs."), "{notice}");
+    }
+
+    #[test]
+    fn a_quoted_tab_and_a_quoted_backslash_and_t_never_read_the_same() {
+        // cx3-5: the brain shows a type line's text quoted (commands.py
+        // shown_line). C:, a Tab and "emp folder" read `type "C:\temp
+        // folder"`; the path C:\temp folder reads `type "C:\\temp folder"`.
+        let reason = " (the focused element is unknown)";
+        let tab = summary_text(&format!("type \"C:\\temp folder\"{reason}")).text;
+        let path = summary_text(&format!("type \"C:\\\\temp folder\"{reason}")).text;
+        assert_ne!(tab, path);
+        let tabs = |text: &str| {
+            let chars: Vec<char> = text.chars().collect();
+            typed_keys(&chars).0.iter().filter(|key| key.tab).count()
+        };
+        assert_eq!((tabs(&tab), tabs(&path)), (1, 0), "a Tab only in the first");
+        // Unquoted, as a model may write them, the two read the same once a
+        // real Tab shows as \t: the brain never shows them so.
+        assert_eq!(
+            summary_text("type C:\temp folder").text,
+            summary_text("type C:\\temp folder").text
+        );
     }
 
     #[test]
@@ -4709,6 +4961,9 @@ mod tests {
         for text in [
             front_changed_text(long),
             front_changed_text(""),
+            late_front_text(long),
+            late_front_text(""),
+            AIM_FIRST.to_string(),
             stays_over_text("Allow", long, "Close it, or click Deny."),
             stays_over_text("Allow", "", "Close it, or click Deny."),
         ] {
@@ -4729,21 +4984,103 @@ mod tests {
         assert!(front_unchanged(Some(asked), Some(asked)));
         assert!(!front_unchanged(Some(asked), Some(other)), "another window in front");
         assert!(!front_unchanged(Some(asked), None), "no window in front now");
-        assert!(
-            front_unchanged(None, Some(other)),
-            "none in front as it was asked: no check"
+        assert!(front_unchanged(None, None), "none in front since the question");
+        let chrome = Front {
+            root: asked,
+            exe: "chrome.exe".into(),
+        };
+        let teams = Front {
+            root: other,
+            exe: "ms-teams.exe".into(),
+        };
+        assert_eq!(allow_click(Some(&chrome), Some(chrome.clone())), AllowClick::Yes);
+        assert_eq!(allow_click(Some(&chrome), Some(teams.clone())), AllowClick::Changed);
+        assert_eq!(allow_click(Some(&chrome), None), AllowClick::Changed);
+        // rr3-front-unbound-when-nothing-was-in-front (cx3-2): asked while
+        // the PC was locked or a UAC prompt held the screen, Windows named
+        // no window in front. The question is tied to the first window in
+        // front since, never left free: a switch to Teams is then refused.
+        let tied = late_front(None, || Some(chrome.clone()));
+        assert_eq!(tied, Some(chrome.clone()), "the first window in front since");
+        assert!(!front_unchanged(tied.as_ref().map(|f| f.root), Some(other)));
+        assert_eq!(allow_click(tied.as_ref(), Some(teams.clone())), AllowClick::Changed);
+        assert_eq!(
+            late_front(Some(chrome.clone()), || Some(teams.clone())),
+            Some(chrome.clone()),
+            "tied once, for good"
         );
-        assert!(front_unchanged(None, None));
+        assert_eq!(late_front(None, || None), None, "still no window in front");
+        // A click on Allow before the tick that ties it: tied to the window
+        // in front now, which the window names, and that click not taken.
+        assert_eq!(allow_click(None, Some(teams.clone())), AllowClick::Tied(teams));
+        assert_eq!(allow_click(None, None), AllowClick::Yes, "no window in front, ever");
+        assert_eq!(
+            late_front_text("ms-teams.exe"),
+            "This question opened while no window was in front. The step will act on ms-teams.exe: click Allow \
+             again if that is right, or click Deny."
+        );
+        assert_eq!(
+            late_front_text(""),
+            "This question opened while no window was in front. The step will act on the window in front now: \
+             click Allow again if that is right, or click Deny."
+        );
+        // rr3-front-notice-invites-a-click-that-retargets: a click inside
+        // that window could select another tab, row or file.
         assert_eq!(
             front_changed_text("notepad.exe"),
-            "The window in front changed since this question (it was notepad.exe). Click that window, then Allow, \
-             or click Deny."
+            "The window in front changed since this question (it was notepad.exe). Bring it back with its taskbar \
+             button or Alt+Tab, not a click inside it, then click Allow, or click Deny."
         );
         assert_eq!(
             front_changed_text(""),
-            "The window in front changed since this question. Click the window that was in front, then Allow, or \
-             click Deny."
+            "The window in front changed since this question. Bring back the window that was in front with its \
+             taskbar button or Alt+Tab, not a click inside it, then click Allow, or click Deny."
         );
+    }
+
+    #[test]
+    fn allow_takes_a_click_only_once_the_pointer_moved_onto_it() {
+        // rr3-slot-rest-defeated-by-clamped-slots: on this PC (192 DPI, a
+        // 2880x1704 work area, a window 722 pixels wide, slots 690 apart
+        // from 84), every slot from 2 on opens at the bottom of the screen,
+        // Allow on the same pixels, whatever slot rests.
+        let work = rect(0, 0, 2880, 1704);
+        let at = |slot| confirm_origin(work, (722, 242), 84, 690, slot);
+        assert_eq!(at(2), at(3));
+        assert_eq!(at(2), at(5));
+        let allow = rect(1904, 1623, 176, 56);
+        let rest = POINT { x: 1990, y: 1650 };
+        let mut aim = Aim::new(allow, Some(rest));
+        assert!(!aim.moved, "opened under a pointer that rests there");
+        aim.pointer(rest);
+        assert!(
+            !aim.moved,
+            "Windows' own move as the window appears: from where it rests"
+        );
+        aim.pointer(POINT { x: 1991, y: 1650 });
+        assert!(aim.moved, "the user's move");
+        aim.placed(allow, || {
+            panic!("Allow did not move: where the pointer rests is not read")
+        });
+        assert!(
+            aim.moved,
+            "came forward, or grew upward at the bottom of the screen: Allow is where it was"
+        );
+        let lower = rect(1904, 1703, 176, 56);
+        let here = POINT { x: 1991, y: 1720 };
+        aim.placed(lower, || Some(here));
+        assert_eq!(aim, Aim::new(lower, Some(here)), "Allow moved: move onto it again");
+        // Windows would not say where the pointer rests (a locked PC): the
+        // first move seen on Allow stands in for it.
+        let mut blind = Aim::new(allow, None);
+        blind.pointer(rest);
+        blind.pointer(rest);
+        assert!(!blind.moved);
+        blind.pointer(POINT { x: 1910, y: 1630 });
+        assert!(blind.moved);
+        // GetMessagePos: x in the low word, y in the high word, signed.
+        assert_eq!(message_point(0x0064_00C8), POINT { x: 200, y: 100 });
+        assert_eq!(message_point(0xFFF6_FFEC), POINT { x: -20, y: -10 });
     }
 
     #[test]
@@ -4818,6 +5155,148 @@ mod tests {
             assert!(!IsWindowVisible(ui.status.window.hwnd).as_bool(), "never shown");
             assert!(!IsWindowVisible(ui.pill.window.hwnd).as_bool(), "never shown");
         }
+    }
+
+    #[test]
+    fn a_click_that_did_not_move_onto_allow_answers_nothing_and_closed_slots_rest() {
+        // rr3-slot-rest-defeated-by-clamped-slots and the wiring of
+        // take_confirm, on this test's own windows, which never show. They
+        // hold PROMPT_OPEN up while they live.
+        let _turn = crate::win::input::SWITCH_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_send_updates, updates) = std::sync::mpsc::channel();
+        let (commands, answers) = std::sync::mpsc::channel();
+        let mut ui = StatusUi {
+            updates,
+            commands,
+            status: StatusWindow::open().expect("a hidden status window"),
+            pill: PillWindow::open().expect("a hidden pill"),
+            confirms: Vec::new(),
+            freed: Vec::new(),
+            label: String::new(),
+            status_text: String::new(),
+            recipients: String::new(),
+            stopped: None,
+            fatal: None,
+            end: None,
+        };
+        let rest = POINT { x: 10, y: 10 };
+        let hidden = |id: &str, slot| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut confirm = ConfirmWindow::new(id.into(), "press w (held: control)", slot, deadline)
+                .expect("a hidden confirmation");
+            confirm.aim = Aim::new(screen_rect(confirm.allow), Some(rest));
+            confirm
+        };
+        let click = |window, id| Event::Click {
+            window,
+            id,
+            extra: 0,
+            at: Instant::now() + Duration::from_secs(60),
+            covered: false,
+        };
+        let answer = |confirm_id: &str, approved| UiCommand::Confirm {
+            confirm_id: confirm_id.into(),
+            approved,
+        };
+        ui.confirms.push(hidden("c1", 2));
+        let window = ui.confirms[0].window.hwnd;
+        EVENTS.with(|q| q.borrow_mut().clear());
+        // Windows' own move as the window appears, from where the pointer
+        // rests, then a click: no answer, and the window says why.
+        push(Event::Pointer { window, at: rest });
+        push(click(window, ID_ALLOW));
+        ui.handle_events();
+        assert_eq!(ui.confirms.len(), 1);
+        assert_eq!(ui.confirms[0].refusal_text, AIM_FIRST);
+        assert!(answers.try_recv().is_err(), "no answer");
+        // Deny: the answer, and its slot rests.
+        push(click(window, ID_REFUSE));
+        ui.handle_events();
+        assert!(ui.confirms.is_empty());
+        assert_eq!(answers.try_recv(), Ok(answer("c1", false)));
+        // Moved onto Allow: the click goes on to the window in front, here
+        // the one it was asked in.
+        let chrome = Front {
+            root: HWND(8 as *mut _),
+            exe: "chrome.exe".into(),
+        };
+        let teams = Front {
+            root: HWND(16 as *mut _),
+            exe: "ms-teams.exe".into(),
+        };
+        ui.confirms.push(hidden("c2", 0));
+        let window = ui.confirms[0].window.hwnd;
+        EVENTS.with(|q| q.borrow_mut().clear());
+        push(Event::Pointer {
+            window,
+            at: POINT { x: 11, y: 10 },
+        });
+        ui.handle_events();
+        assert!(ui.confirms[0].aim.moved);
+        // Asked while no window was in front: the next tick with one in
+        // front ties it, for good, and a switch is then refused.
+        ui.count_down(|| None);
+        assert_eq!(ui.confirms[0].front, None, "still none in front");
+        ui.count_down(|| Some(chrome.clone()));
+        ui.count_down(|| Some(teams.clone()));
+        assert_eq!(ui.confirms[0].front, Some(chrome.clone()));
+        ui.allow(0, Some(teams.clone()));
+        assert_eq!(ui.confirms[0].refusal_text, front_changed_text("chrome.exe"));
+        assert!(answers.try_recv().is_err(), "not taken");
+        ui.allow(0, Some(chrome.clone()));
+        assert_eq!(answers.try_recv(), Ok(answer("c2", true)));
+        // A click on Allow before a tick tied it: tied to the window in
+        // front now, which the window names, and the next click counts.
+        ui.confirms.push(hidden("c5", 4));
+        ui.confirms[0].aim.moved = true;
+        ui.allow(0, Some(teams.clone()));
+        assert_eq!(ui.confirms[0].refusal_text, late_front_text("ms-teams.exe"));
+        assert_eq!(ui.confirms[0].front, Some(teams.clone()));
+        assert!(answers.try_recv().is_err(), "not taken");
+        ui.allow(0, Some(teams));
+        assert_eq!(answers.try_recv(), Ok(answer("c5", true)));
+        // Closed elsewhere (Paused denies it), or timed out: nothing sent,
+        // and their slots rest too.
+        ui.confirms.push(hidden("c3", 1));
+        ui.update(UiUpdate::ConfirmClosed {
+            confirm_id: "c3".into(),
+        });
+        let mut late = hidden("c4", 3);
+        late.deadline = Instant::now();
+        ui.confirms.push(late);
+        ui.count_down(|| None);
+        assert!(ui.confirms.is_empty());
+        assert!(answers.try_recv().is_err(), "no answer is no answer");
+        let mut resting: Vec<usize> = ui.freed.iter().map(|&(slot, _)| slot).collect();
+        resting.sort_unstable();
+        assert_eq!(resting, [0, 1, 2, 3, 4]);
+        assert_eq!(free_slot(&[], &ui.freed, Instant::now()), 5);
+        // SAFETY: plain queries on this test's own windows.
+        unsafe {
+            assert!(!IsWindowVisible(ui.status.window.hwnd).as_bool(), "never shown");
+            assert!(!IsWindowVisible(ui.pill.window.hwnd).as_bool(), "never shown");
+        }
+    }
+
+    #[test]
+    fn a_forged_move_never_aims_at_allow() {
+        let (window, allow) = hidden_consent();
+        let on_it = LPARAM(5 | (5 << 16));
+        EVENTS.with(|q| q.borrow_mut().clear());
+        // SAFETY: messages to this test's own hidden window and button.
+        unsafe {
+            SendMessageW(allow, WM_MOUSEMOVE, Some(WPARAM(0)), Some(on_it));
+            PostMessageW(Some(allow), WM_MOUSEMOVE, WPARAM(0), on_it).expect("posted");
+        }
+        handle_posted();
+        let aimed = EVENTS.with(|q| {
+            q.borrow_mut()
+                .drain(..)
+                .any(|e| matches!(e, Event::Pointer { window: w, .. } if w == window.hwnd))
+        });
+        assert!(!aimed, "only the user's real moves count");
     }
 
     #[test]
