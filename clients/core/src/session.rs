@@ -146,6 +146,12 @@ pub mod reasons {
     /// go and the step denied at once, since it can no longer run as asked.
     /// The question never shows.
     pub const MID_DRAG: &str = "the agent held a mouse button when it asked";
+    /// Asked while the agent held a key other than Shift, Ctrl, Alt or Win
+    /// (Return, Backspace, a letter): let go for the question and pressed
+    /// again after a yes, it would act a second time before the step ran.
+    /// Every held key is let go and the step denied at once; the question
+    /// never shows.
+    pub const HELD_KEY: &str = "the agent held a key that acts when it goes down";
     /// The keys the agent held could not be let go before the question
     /// showed: nobody can tell what is still down, so the step is denied at
     /// once and the question never shows.
@@ -199,7 +205,8 @@ struct Pending {
     deadline: f64,
     /// Keys the agent held when the brain asked, let go of before the
     /// question showed: they go down again just before the line it asks
-    /// about, if the user approves it.
+    /// about, if the user approves it. Modifiers only: a question asked while
+    /// the agent held any other key is a no at once ([`reasons::HELD_KEY`]).
     parked: Vec<String>,
 }
 
@@ -244,6 +251,13 @@ fn mapping_for(frames: &VecDeque<SentFrame>, sent: u32, seq: u32, coordinates: b
 /// The agent holds a mouse button (`Input::held` names): the pointer drags.
 fn holds_button(held: &[String]) -> bool {
     held.iter().any(|k| plan::mouse_button(k).is_some())
+}
+
+/// The agent holds a key that acts when it goes down (`Input::held` names):
+/// anything but a mouse button or a modifier ([`plan::is_modifier`]).
+fn holds_acting_key(held: &[String]) -> bool {
+    held.iter()
+        .any(|k| plan::mouse_button(k).is_none() && !plan::is_modifier(k))
 }
 
 const POINTER_REFUSAL_HINT: &str =
@@ -342,10 +356,10 @@ pub struct Client<T: Transport> {
     grace_after_t: Option<f64>,
     /// The newest monitor time seen so far.
     last_input_t: Option<f64>,
-    /// Keys let go of before a question showed, and the cmd_id of the line
-    /// it asked about, once the user approved it: they go down again just
-    /// before that line runs. Any other command, a stop or a takeover, the
-    /// task's end, or Drive consent turned off forgets them: they stay up.
+    /// Modifiers let go of before a question showed, and the cmd_id of the
+    /// line it asked about, once the user approved it: they go down again
+    /// just before that line runs. Any other command, a stop or a takeover,
+    /// the task's end, or Drive consent turned off forgets them: they stay up.
     press_again: Option<(String, Vec<String>)>,
     /// The questions that ran out of time lately, newest last.
     timed_out: VecDeque<String>,
@@ -800,8 +814,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
-        // The keys let go of before the user approved this very line go down
-        // again just before it; for any other command they stay up.
+        // The modifiers let go of before the user approved this very line go
+        // down again just before it; for any other command they stay up.
         let parked = self
             .press_again
             .take()
@@ -873,15 +887,18 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// The keys the agent held when the brain asked about the line that runs
-    /// now, let go of while the user read the question: down again, in the
-    /// order they first went down, before the line's own events. A post that
-    /// fails lets go of what it pressed, and the line does not run.
+    /// The modifiers the agent held when the brain asked about the line that
+    /// runs now, let go of while the user read the question: down again, in
+    /// the order they first went down, before the line's own events. Any
+    /// other key is never pressed again, should one still be parked: going
+    /// down, it would act a second time (Return sends, Backspace erases), and
+    /// `ask_user` says no at once to a question asked while one is held. A
+    /// post that fails lets go of what it pressed, and the line does not run.
     fn press_again(&mut self, keys: &[String], target: Option<TargetBinding>) -> Result<(), String> {
+        let keys: Vec<&String> = keys.iter().filter(|key| plan::is_modifier(key)).collect();
         let events: Vec<plan::PlannedEvent> = keys
             .iter()
-            .filter(|key| plan::mouse_button(key).is_none())
-            .map(|key| plan::PlannedEvent::KeyDown { key: key.clone() })
+            .map(|key| plan::PlannedEvent::KeyDown { key: (*key).clone() })
             .collect();
         if events.is_empty() {
             return Ok(());
@@ -1053,12 +1070,17 @@ impl<T: Transport> Client<T> {
     /// holds.
     ///
     /// While a question waits, nothing runs and the agent holds nothing: in
-    /// Drive the keys it held went up before the question showed (they go
-    /// down again only for the line the user approves), and a held button (a
-    /// drag) made the question a no at once. So the user's pointer on its way
-    /// to the question, and their own clicks, scrolls and keys elsewhere, are
-    /// no takeover and carry none of the agent's keys. Right after an answer,
-    /// their hand leaving the question is no takeover either: moves only, for
+    /// Drive the modifiers it held went up before the question showed (they
+    /// go down again only for the line the user approves), and a held button
+    /// (a drag) or a held key that is not a modifier made the question a no
+    /// at once. So the user's input while it waits is no takeover and carries
+    /// none of the agent's keys. It can still change what the approved line
+    /// does, which acts on whatever window and selection are current when it
+    /// runs: the session does not tie the yes to a window. The app UI takes
+    /// Allow only while the window that was in front when the question opened
+    /// is still in front, and a click inside that window can still move its
+    /// focus or selection. Right after an answer, the user's hand leaving the
+    /// question is no takeover either: moves only, for
     /// `cfg.takeover_grace_s`.
     ///
     /// A monitor that reports itself lost ([`UserEventKind::MonitorLost`])
@@ -1228,8 +1250,8 @@ impl<T: Transport> Client<T> {
     /// `cfg.takeover_grace_s`. A yes that comes after the question's time is
     /// up closes it as [`reasons::TOO_LATE`], also when it already closed as
     /// timed out, so the UI can say why nothing runs. A yes to a question
-    /// asked while the agent held keys has the line it asks about press them
-    /// again first.
+    /// asked while the agent held modifiers has the line it asks about press
+    /// them again first.
     pub fn answer_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
         self.grace_until = Some(self.now() + self.cfg.takeover_grace_s);
         self.grace_after_t = self.last_input_t;
@@ -1309,12 +1331,13 @@ impl<T: Transport> Client<T> {
     /// A `confirm.request`. Without a UI the policy answers at once (deny by
     /// default). With one it waits for the user: the brain's countdown, never
     /// over a minute, ending [`CONFIRM_MARGIN_S`] before the brain's. While
-    /// stopped or after a takeover it is a no at once. In Drive, keys the
-    /// agent holds go up before the question shows, so nothing the user does
-    /// meanwhile carries them, and go down again just before the line it asks
-    /// about if the user approves it; a held mouse button (a drag) is let go
-    /// and the question is a no at once, which the UI hears
-    /// ([`reasons::MID_DRAG`]).
+    /// stopped or after a takeover it is a no at once. In Drive, modifiers
+    /// the agent holds go up before the question shows, so nothing the user
+    /// does meanwhile carries them, and go down again just before the line it
+    /// asks about if the user approves it. A held mouse button (a drag), or a
+    /// held key that is not a modifier, is let go and the question is a no at
+    /// once, which the UI hears ([`reasons::MID_DRAG`], [`reasons::HELD_KEY`]):
+    /// pressed again, a key such as Return would act a second time.
     fn ask_user(&mut self, r: &ConfirmRequest) -> Result<(), String> {
         let held_back = self.stopped || self.takeover_pending;
         if !self.cfg.confirm_ui || held_back {
@@ -1345,11 +1368,35 @@ impl<T: Transport> Client<T> {
             ));
             return self.close_confirm(r.confirm_id.clone(), false, reasons::MID_DRAG);
         }
+        if self.cfg.mode == Mode::Drive && holds_acting_key(&held) {
+            // A key other than a modifier acts the moment it goes down
+            // (Return sends, Backspace erases, a letter types). Let go for
+            // the question and pressed again after a yes, it would act a
+            // second time before the line asked about. Let go of every key
+            // and say no at once, to the UI too. Nothing is parked and no
+            // earlier yes is kept, so no later line, stop or exit presses or
+            // releases these keys again.
+            self.press_again = None;
+            return match self.b.input.let_go() {
+                Ok(released) => {
+                    self.log.push(format!(
+                        "confirm false: asked holding a key that acts, released {released:?}: {}",
+                        r.summary
+                    ));
+                    self.close_confirm(r.confirm_id.clone(), false, reasons::HELD_KEY)
+                }
+                Err(e) => {
+                    // What is still down is unknown: the user hears that.
+                    self.log.push(format!("confirm false: letting go failed: {e}"));
+                    self.close_confirm(r.confirm_id.clone(), false, reasons::NOT_LET_GO)
+                }
+            };
+        }
         if self.cfg.mode == Mode::Drive && !held.is_empty() {
-            // Keys the agent holds go up before the question shows: the
-            // user's clicks, scrolls and keys while it waits must not carry
-            // them (a click becomes Ctrl+click). The line asked about gets
-            // them back once the user approves it (`press_again`).
+            // The modifiers the agent holds go up before the question shows:
+            // the user's clicks, scrolls and keys while it waits must not
+            // carry them (a click becomes Ctrl+click). The line asked about
+            // gets them back once the user approves it (`press_again`).
             match self.b.input.let_go() {
                 Ok(released) => {
                     self.log.push(format!("let go before a question: {released:?}"));
@@ -1537,5 +1584,46 @@ mod tests {
         assert!(holds_button(&held(&["shift", "mouse_left"])));
         assert!(holds_button(&held(&["mouse_right"])));
         assert!(holds_button(&held(&["mouse_middle"])));
+    }
+
+    #[test]
+    fn a_held_key_acts_when_it_goes_down_unless_it_is_a_modifier() {
+        let held = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(!holds_acting_key(&held(&[])));
+        assert!(!holds_acting_key(&held(&["ctrl", "shift", "alt", "win"])));
+        assert!(!holds_acting_key(&held(&["rightcontrol", "rightoption"])));
+        assert!(!holds_acting_key(&held(&["mouse_left"])), "a button is a drag");
+        assert!(holds_acting_key(&held(&["ctrl", "return"])));
+        assert!(holds_acting_key(&held(&["backspace"])));
+        assert!(holds_acting_key(&held(&["shift", "a"])));
+        assert!(holds_acting_key(&held(&["capslock"])), "it toggles going down");
+    }
+
+    #[test]
+    fn an_approved_line_presses_again_only_the_modifiers_parked_for_it() {
+        // cx2-1, second guard: a key that acts, or a button, still parked
+        // for the line is never pressed again; the modifiers are, in order.
+        let (end, _brain) = crate::transport::mem_pair();
+        let (backends, h) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        let parked = ["control", "return", "mouse_left", "shift"].map(String::from).to_vec();
+        c.press_again = Some(("c2".into(), parked));
+        let result = c.execute(&WireCommand {
+            cmd_id: "c2".into(),
+            line: "press w".into(),
+            seq: None,
+            frame_seq: Some(1),
+            mode: Some(Mode::Drive),
+            target: None,
+            element: None,
+        });
+        assert!(result.ok, "{result:?}");
+        let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+        assert_eq!(posted, ["key_down control", "key_down shift", "key_down w", "key_up w"]);
+        assert_eq!(h.held.borrow().names(), ["control", "shift"]);
     }
 }
