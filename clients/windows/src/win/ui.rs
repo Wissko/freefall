@@ -40,10 +40,13 @@
 //!   counts: no window of Freefall's can rise above it, and Windows grants
 //!   UIAccess only to a signed program installed in a protected folder;
 //! - Allow answers a confirmation only while the window that was in front
-//!   as it was asked still is, or, for a question asked while no window
-//!   was in front, the first one in front since ([`late_front`]): the
-//!   approved step acts on whatever is in front when it runs
-//!   ([`front_unchanged`]);
+//!   as it was asked still is ([`front_unchanged`]): the approved step acts
+//!   on whatever is in front when it runs. A question asked while no window
+//!   was in front is tied to the first one in front at a tick since (every
+//!   100 ms) or at a click on Allow, and that click is not taken
+//!   ([`late_front`], [`allow_click`]). While Windows names no window in
+//!   front, as the question was asked, at every tick since and at the
+//!   click, Allow answers: there is no window to tie it to;
 //! - Allow takes a click only once the user's pointer moved onto it since
 //!   it appeared where it is ([`Aim`]): a question that opens, or moves,
 //!   under a pointer that rests there takes no click that did not move
@@ -2855,7 +2858,9 @@ struct ConfirmWindow {
     _prompt: PromptGuard,
     id: String,
     slot: usize,
-    /// The window in front as the question was asked ([`front_unchanged`]).
+    /// The window the question is tied to: the one in front as it was
+    /// asked, else the first one found in front since; None while none was
+    /// ([`late_front`], [`front_unchanged`]).
     front: Option<Front>,
     /// Why the last click on Allow was not taken, in bold under the summary
     /// and its notice ([`ConfirmWindow::refuse`]); empty while none was.
@@ -3092,10 +3097,10 @@ fn about_resume(status: &str) -> bool {
     status.starts_with(RESUME_NOT_TAKEN)
 }
 
-/// The window in front as a question was asked: its root window, and the
-/// file name of its program ("" when Windows would not say), never its
-/// title. Allow answers only while that window is still in front
-/// ([`front_unchanged`]).
+/// The window in front as a question was asked, or found in front since
+/// ([`late_front`]): its root window, and the file name of its program (""
+/// when Windows would not say), never its title. Allow answers only while
+/// that window is still in front ([`front_unchanged`]).
 #[derive(Clone, Debug, PartialEq)]
 struct Front {
     root: HWND,
@@ -3119,21 +3124,28 @@ fn front_now() -> Option<Front> {
 }
 
 /// Whether Allow may answer a question tied to `asked`, the root of the
-/// window in front as it was asked ([`late_front`]), now that `now` is. The
-/// approved step acts on what is in front when it runs (a key has no point
-/// to check), so after a window switch while the question waited it would
-/// act on another window. None for `asked`: no window has been in front
-/// since the question was asked, and none is now ([`allow_click`] ties the
-/// question first when one is).
+/// window in front as it was asked or found in front since ([`late_front`]),
+/// now that `now` is. The approved step acts on what is in front when it
+/// runs (a key has no point to check), so after a window switch while the
+/// question waited it would act on another window. True whatever `now` is
+/// for `asked` None, a question tied to no window yet: [`allow_click`]
+/// first ties such a question to the window in front now, when one is, and
+/// does not take that click, so a click counts this way only while Windows
+/// names no window in front, as the question was asked, at every tick since
+/// and at the click.
 fn front_unchanged(asked: Option<HWND>, now: Option<HWND>) -> bool {
     asked.is_none_or(|asked| now == Some(asked))
 }
 
-/// The window a question is tied to: the one in front as it was asked
-/// (`asked`), else the first one in front since (`now`, read only then).
-/// Windows names none while the PC is locked or a UAC prompt holds the
-/// screen, and for a moment while windows switch: a question asked then is
-/// tied as soon as a window is in front, never left free.
+/// The window a question is tied to: `asked` once it is tied (the window in
+/// front as it was asked, or the first one found in front since), else the
+/// one in front now (`now`, read only then), which ties it, or None while
+/// no window is. Windows names none while the PC is locked or a UAC prompt
+/// holds the screen, and for a moment while windows switch. Every tick
+/// (100 ms, [`StatusUi::count_down`]) asks this, so a question asked then
+/// is tied to the first window a tick finds in front, unless a click on
+/// Allow finds one first ([`allow_click`]). Until then it is tied to none,
+/// and a click on Allow while no window is in front answers it.
 fn late_front(asked: Option<Front>, now: impl FnOnce() -> Option<Front>) -> Option<Front> {
     asked.or_else(now)
 }
@@ -3142,17 +3154,23 @@ fn late_front(asked: Option<Front>, now: impl FnOnce() -> Option<Front>) -> Opti
 /// window of another program covered it ([`StatusUi::allow`]).
 #[derive(Debug, PartialEq)]
 enum AllowClick {
-    /// The answer.
+    /// The answer: the window the question is tied to is in front, or it is
+    /// tied to none and no window is in front now either.
     Yes,
-    /// Not taken: the window in front changed since the question.
+    /// Not taken: the window the question is tied to is not in front now
+    /// (another one is, or none).
     Changed,
-    /// Not taken: the question opened while no window was in front, and is
-    /// tied from now on to this one, in front now, which it names.
+    /// Not taken: the question is tied to no window yet (none was in front
+    /// as it was asked, nor at a tick since), and is tied from now on to
+    /// this one, in front now, which it names.
     Tied(Front),
 }
 
-/// [`AllowClick`] for a question tied to `asked` ([`late_front`]) while
-/// `now` is in front.
+/// [`AllowClick`] for a question tied to `asked` ([`late_front`]; None
+/// while tied to no window) while `now` is in front (None when no window
+/// is). A question tied to none is tied to `now` when a window is in front;
+/// with none in front either, there is nothing to tie it to, and the click
+/// is the answer.
 fn allow_click(asked: Option<&Front>, now: Option<Front>) -> AllowClick {
     match (asked, now) {
         (None, Some(now)) => AllowClick::Tied(now),
@@ -3492,8 +3510,9 @@ impl StatusUi {
     /// file name, never a window title), and so does app.log: the user
     /// brings that window back and clicks Allow, or clicks Deny. A question
     /// asked while no window was in front, and not tied to one yet, is tied
-    /// now to `now`, which the confirmation names: the next click on Allow
-    /// counts.
+    /// now to `now` when a window is in front, which the confirmation names:
+    /// the next click on Allow counts. With none in front now either, the
+    /// click is the answer.
     fn allow(&mut self, index: usize, now: Option<Front>) {
         let click = allow_click(self.confirms[index].front.as_ref(), now);
         if click == AllowClick::Yes {
@@ -5275,6 +5294,148 @@ mod tests {
         assert_eq!(free_slot(&[], &ui.freed, Instant::now()), 5);
         // SAFETY: plain queries on this test's own windows.
         unsafe {
+            assert!(!IsWindowVisible(ui.status.window.hwnd).as_bool(), "never shown");
+            assert!(!IsWindowVisible(ui.pill.window.hwnd).as_bool(), "never shown");
+        }
+    }
+
+    #[test]
+    fn allow_that_moves_needs_a_new_move_onto_it_and_allow_that_stays_does_not() {
+        // rr3-slot-rest-defeated-by-clamped-slots: the wiring from
+        // Event::Moved to Aim::placed, on this test's own windows, which
+        // never show. They hold PROMPT_OPEN up while they live.
+        let _turn = crate::win::input::SWITCH_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_send_updates, updates) = std::sync::mpsc::channel();
+        let (commands, answers) = std::sync::mpsc::channel();
+        let mut ui = StatusUi {
+            updates,
+            commands,
+            status: StatusWindow::open().expect("a hidden status window"),
+            pill: PillWindow::open().expect("a hidden pill"),
+            confirms: Vec::new(),
+            freed: Vec::new(),
+            label: String::new(),
+            status_text: String::new(),
+            recipients: String::new(),
+            stopped: None,
+            fatal: None,
+            end: None,
+        };
+        // Where the pointer rested as each question appeared: off every
+        // screen, so never where Windows says it rests once Allow moved.
+        let rest = POINT { x: -30_000, y: -30_000 };
+        // Asked in a window that is never in front here: a click that gets
+        // past the aim check is not taken either, and says so instead.
+        let chrome = Front {
+            root: HWND(8 as *mut _),
+            exe: "chrome.exe".into(),
+        };
+        let switched = front_changed_text("chrome.exe");
+        let hidden = |id: &str, slot| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut confirm = ConfirmWindow::new(id.into(), "press w (held: control)", slot, deadline)
+                .expect("a hidden confirmation");
+            confirm.front = Some(chrome.clone());
+            confirm.aim = Aim::new(screen_rect(confirm.allow), Some(rest));
+            confirm
+        };
+        // The user's move onto Allow: two points on it, so it counts
+        // wherever the pointer rested.
+        let move_onto = |window, allow| {
+            let on = screen_rect(allow);
+            for dx in [1, 2] {
+                let at = POINT {
+                    x: on.left + dx,
+                    y: on.top + 1,
+                };
+                push(Event::Pointer { window, at });
+            }
+        };
+        let click = |ui: &mut StatusUi, window, id| {
+            ui.click(window, id, 0, Instant::now() + Duration::from_secs(60), false);
+        };
+        let moved_queued = |window| {
+            EVENTS.with(|q| {
+                q.borrow()
+                    .iter()
+                    .any(|e| matches!(e, Event::Moved { window: w, .. } if *w == window))
+            })
+        };
+        // Slot 0: the bold line that says why a click was not taken grows
+        // the window downward, and Allow moves with it.
+        ui.confirms.push(hidden("c1", 0));
+        let (window, allow) = (ui.confirms[0].window.hwnd, ui.confirms[0].allow);
+        EVENTS.with(|q| q.borrow_mut().clear());
+        move_onto(window, allow);
+        ui.handle_events();
+        assert!(ui.confirms[0].aim.moved, "the user moved onto Allow");
+        let before = screen_rect(allow);
+        click(&mut ui, window, ID_ALLOW);
+        assert_eq!(ui.confirms[0].refusal_text, switched);
+        let after = screen_rect(allow);
+        assert!(after.top > before.top, "Allow moved down: {before:?} to {after:?}");
+        assert!(moved_queued(window), "Windows says the window moved");
+        ui.handle_events();
+        // The move made before no longer counts: the pointer must move onto
+        // Allow again, from where it rests now, read again.
+        let aim = ui.confirms[0].aim;
+        assert!(!aim.moved, "the move made before no longer counts");
+        assert_eq!(aim.allow, after);
+        assert_ne!(aim.rest, Some(rest), "where the pointer rests now, read again");
+        // A click without that new move is not taken.
+        click(&mut ui, window, ID_ALLOW);
+        assert_eq!(ui.confirms[0].refusal_text, AIM_FIRST);
+        ui.handle_events();
+        // Moved onto Allow again: the next click gets past the aim check.
+        move_onto(window, allow);
+        ui.handle_events();
+        click(&mut ui, window, ID_ALLOW);
+        assert_eq!(ui.confirms[0].refusal_text, switched, "past the aim check");
+        ui.handle_events();
+        assert!(answers.try_recv().is_err(), "no answer");
+        // SAFETY: a plain query on this test's own window.
+        assert!(!unsafe { IsWindowVisible(window) }.as_bool(), "never shown");
+        click(&mut ui, window, ID_REFUSE);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(UiCommand::Confirm {
+                confirm_id: "c1".into(),
+                approved: false
+            })
+        );
+        // Slot 9, at the bottom of the screen: the window grows upward and
+        // Allow stays where it was, so the move made before still counts.
+        ui.confirms.push(hidden("c2", 9));
+        let (window, allow) = (ui.confirms[0].window.hwnd, ui.confirms[0].allow);
+        assert_eq!(screen_rect(window).bottom, primary().1.bottom, "at the bottom");
+        EVENTS.with(|q| q.borrow_mut().clear());
+        move_onto(window, allow);
+        ui.handle_events();
+        let (before, top) = (screen_rect(allow), screen_rect(window).top);
+        click(&mut ui, window, ID_ALLOW);
+        assert_eq!(ui.confirms[0].refusal_text, switched);
+        assert!(screen_rect(window).top < top, "the window grew upward");
+        assert_eq!(screen_rect(allow), before, "Allow stayed where it was");
+        assert!(moved_queued(window), "Windows says the window moved");
+        ui.handle_events();
+        // Allow did not move: the aim is as it was, and where the pointer
+        // rests is not read again.
+        let kept = Aim {
+            allow: before,
+            rest: Some(rest),
+            moved: true,
+        };
+        assert_eq!(ui.confirms[0].aim, kept, "the move made before still counts");
+        // The next click gets past the aim check without another move.
+        click(&mut ui, window, ID_ALLOW);
+        assert_eq!(ui.confirms[0].refusal_text, switched, "past the aim check");
+        ui.handle_events();
+        assert!(answers.try_recv().is_err(), "no answer");
+        // SAFETY: plain queries on this test's own windows.
+        unsafe {
+            assert!(!IsWindowVisible(window).as_bool(), "never shown");
             assert!(!IsWindowVisible(ui.status.window.hwnd).as_bool(), "never shown");
             assert!(!IsWindowVisible(ui.pill.window.hwnd).as_bool(), "never shown");
         }
