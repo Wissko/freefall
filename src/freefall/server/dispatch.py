@@ -4,6 +4,7 @@ import base64
 import math
 import os
 import uuid
+from collections.abc import Iterable
 from contextlib import suppress
 from io import BytesIO
 
@@ -26,7 +27,7 @@ from ..commands import (
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
 from ..tasks.routines import Recording
 
 
@@ -127,6 +128,46 @@ def _reported_name(name: str) -> str:
     return _unside(normalize_key(k) or k)
 
 
+# The Windows client shows a question only while the agent holds nothing but
+# Shift, Ctrl, Alt or Win, left or right (clients/core session.rs ask_user,
+# plan::is_modifier). Any other key acts when it goes down (Return sends,
+# Backspace erases, a letter types): let go for the question and pressed
+# again after a yes, it would act twice. So the client lets go of every held
+# key and says no at once, without showing the question (reasons::HELD_KEY),
+# and confirm.reply has no field for why. The brain refuses such a line
+# itself before it asks (WireGate.finalize) and names the keys to release.
+# Fn is in the gate's MODIFIER_KEYS but not here: the Windows client has no
+# fn key and does not count it as a modifier.
+WINDOWS_QUESTION_MODIFIERS = frozenset({"shift", "control", "option", "cmd"})
+
+
+def held_key_refusal(held: Iterable[str], mode: str, platform: str | None) -> str | None:
+    """The refusal for a line that would ask the user in Windows Drive while
+    the agent holds a key other than Shift, Ctrl, Alt or Win, else None.
+    `held`: the held keys, each named as the agent wrote it (`hold Enter`:
+    enter). A mouse button is no key here: asked mid-drag, the client lets
+    go where the button went down and says no itself (reasons::MID_DRAG)."""
+    if mode != "drive" or resolve_platform(platform) != "windows":
+        return None
+    keys = sorted({k for k in held if _reported_name(k) not in WINDOWS_QUESTION_MODIFIERS | {"mouse"}})
+    if not keys:
+        return None
+    names = " and ".join(keys) if len(keys) < 3 else ", ".join(keys[:-1]) + " and " + keys[-1]
+    return (
+        f"held_key: release {names} first. In Windows Drive a step that needs the user's yes cannot run "
+        "while a key other than Shift, Ctrl, Alt or Win is held."
+    )
+
+
+def written_key(cmd: Command) -> str | None:
+    """The key of a `hold` line as the agent wrote it, lowercased as the
+    Windows client names it (`hold Enter`: enter), or None."""
+    words = cmd.raw.replace(",", " ").split()
+    if cmd.verb == "hold" and len(words) > 1 and normalize_key(words[1]) == cmd.args.get("key"):
+        return words[1].lower()
+    return None
+
+
 class WireGate(SafetyGate):
     def __init__(self, session, decider):
         self.s = session
@@ -150,6 +191,13 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        # For held_names, each key as _reported_name names it: the agent's
+        # word for each key a hold line of this gate put down, the keys its
+        # hold and release lines put down or let go, and whether it let a
+        # `release all` through.
+        self.written: dict[str, str] = {}
+        self.touched: set[str] = set()
+        self.released_all = False
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -173,6 +221,56 @@ class WireGate(SafetyGate):
 
     def mouse_held(self, held=()):
         return super().mouse_held(set(held) | self.reported_held())
+
+    def held_names(self) -> list[str]:
+        """The keys held now, each named as the agent wrote it where the brain
+        knows how: from the hold line this gate let through, else as the
+        client reports it (its own parse of that line, lowercased), else as
+        the gate names it. The gate's record decides every key its own hold
+        and release lines touched: the client reports its keys after it
+        acknowledged the line and sent its next frame, so just after `release
+        return` its last report may still say return. The report adds the
+        keys this gate never touched (a desync), unless the gate let a
+        `release all` through since. From the report only key names count,
+        never other client text; mouse buttons are left out."""
+        reported = self.s.state.get("held")
+        client = {}
+        for name in reported if isinstance(reported, list) else ():
+            word = name.strip().lower() if isinstance(name, str) else ""
+            if normalize_key(word) is not None:
+                client.setdefault(_reported_name(word), word)
+        names = {}
+        for k in self.held:
+            key = _reported_name(k)
+            names[key] = self.written.get(key) or client.get(key) or k
+        if not self.released_all:
+            for key, word in client.items():
+                if key not in self.touched:
+                    names.setdefault(key, word)
+        return [name for key, name in names.items() if key != "mouse"]
+
+    def refuses_held_key(self) -> str | None:
+        """held_key_refusal for a question asked now, or None. Asked
+        mid-drag, the client's own rule applies: it lets go where the button
+        went down and says no (reasons::MID_DRAG)."""
+        s = self.s
+        if s.mode != "drive" or resolve_platform(s.platform) != "windows" or self.mouse_held():
+            return None
+        return held_key_refusal(self.held_names(), s.mode, s.platform)
+
+    def note_keys(self, cmd) -> None:
+        """After a hold or release line was let through: its key is this
+        gate's own to decide (held_names), and a held key keeps the agent's
+        word for it."""
+        key = cmd.args.get("key")
+        if cmd.verb not in ("hold", "release") or key == "mouse":
+            return
+        if key == "all":
+            self.released_all = True
+            return
+        self.touched.add(_reported_name(key))
+        if cmd.verb == "hold":
+            self.written[_reported_name(key)] = written_key(cmd) or key
 
     async def ask(self, cmd, verdict):
         s = self.s
@@ -202,6 +300,15 @@ class WireGate(SafetyGate):
 
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
+        if v.action == "confirm" and self.live and (why := self.refuses_held_key()) is not None:
+            # Asked now, the Windows client would let go of every key and say
+            # no without showing the question, and the agent would read only
+            # "(not confirmed)". Refused here instead, as a denial: no
+            # confirm.request, nothing posted and nothing let go, so the agent
+            # can release the keys and run the line again. As after any
+            # denial, the act or task then stops, and its end (Listening)
+            # lets go of what is held, as always.
+            v = Verdict("deny", why, v.risk, v.decision_ms, v.backend)
         s = self.s
         await s.emit(
             "computer.safety.finished",
@@ -210,7 +317,10 @@ class WireGate(SafetyGate):
             risk=v.risk,
             reason=v.reason,
         )
-        return await super().finalize(cmd, v)
+        v = await super().finalize(cmd, v)
+        if v.action != "deny":
+            self.note_keys(cmd)
+        return v
 
 
 class DryRunOnly(ValueError):
