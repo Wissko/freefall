@@ -998,7 +998,8 @@ impl<T: Transport> Client<T> {
         if !on {
             let released = self.release_input();
             if !released.is_empty() {
-                self.log.push(format!("released when Drive consent ended: {released:?}"));
+                self.log
+                    .push(format!("released when Drive consent ended: {released:?}"));
             }
         }
         self.report_state(true).map(|_| ())
@@ -1072,8 +1073,13 @@ impl<T: Transport> Client<T> {
         if self.pending.iter().any(|p| p.confirm.confirm_id == r.confirm_id) {
             return Ok(()); // asked again: the first question stands
         }
-        // No usable countdown (NaN) waits the longest; one already over is a no.
-        let wait = r.countdown_s.min(CONFIRM_WAIT_MAX_S).max(0.0);
+        // No usable countdown (NaN) waits the longest; one already over is a
+        // no. Not a plain clamp, which would keep a NaN.
+        let wait = if r.countdown_s.is_nan() {
+            CONFIRM_WAIT_MAX_S
+        } else {
+            r.countdown_s.clamp(0.0, CONFIRM_WAIT_MAX_S)
+        };
         let confirm = PendingConfirm {
             confirm_id: r.confirm_id.clone(),
             cmd_id: r.cmd_id.clone(),

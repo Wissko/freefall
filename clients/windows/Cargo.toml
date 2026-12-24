@@ -17,6 +17,13 @@ path = "src/main.rs"
 name = "freefall-fixture"
 path = "src/bin/fixture.rs"
 
+# The persistent app (Drive mode for the brain's MCP tools): a Windows GUI
+# program with its own brain, consent and Stop windows (src/app.rs). On
+# other OSes it only says so; --check works anywhere.
+[[bin]]
+name = "freefall-app"
+path = "src/bin/freefall-app.rs"
+
 [dependencies]
 freefall-client-core.workspace = true
 

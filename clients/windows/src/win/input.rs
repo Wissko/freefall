@@ -41,15 +41,23 @@ pub struct WinInput {
     held_layout: keys::HeldLayout<HKL>,
 }
 
-/// Set by the app while one of its windows waits for the user's answer (the
-/// Drive consent, a confirmation). Until it is cleared, every post in drive
-/// and background mode is refused (`keys::blocked_guard`) and a line being
-/// typed stops at its next character, so the agent's own input can never
-/// answer for the user. Letting go of what the agent holds (`release_all`,
-/// `let_go`) stays allowed: it presses nothing new, and a key left down
-/// would get in the user's way. Process-wide: the app's windows run on
-/// their own UI thread.
+/// Up while one of the app's windows waits for the user's answer (the Drive
+/// consent, a confirmation) or is on its way to the screen. Until it is
+/// down again, every post in drive and background mode is refused
+/// (`keys::blocked_guard`) and a line being typed stops at its next
+/// character, so the agent's own input can never answer for the user.
+/// Letting go of what the agent holds (`release_all`, `let_go`) stays
+/// allowed: it presses nothing new, and a key left down would get in the
+/// user's way. Process-wide: the app's windows run on their own UI thread.
+/// The windows call it `ui::PROMPT_OPEN` and raise it only through
+/// `ui::PromptGuard`, which counts the questions: it goes down with the
+/// last one.
 pub static INPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// The tests that raise or read [`INPUT_BLOCKED`] take turns: it is one
+/// switch for the whole process, and tests run in parallel.
+#[cfg(test)]
+pub(crate) static SWITCH_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn input_blocked() -> bool {
     INPUT_BLOCKED.load(Ordering::SeqCst)
@@ -372,12 +380,13 @@ mod tests {
     fn every_post_waits_for_the_users_answer() {
         // Empty batches: nothing could go out even without the switch, and
         // the refusal comes before any Win32 call.
+        let _turn = SWITCH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut input = WinInput::default();
-        INPUT_BLOCKED.store(true, Ordering::SeqCst);
+        let question = crate::win::ui::PromptGuard::open();
         let drive = input.post(&[], Mode::Drive, None);
         let background = input.post(&[], Mode::Background, None);
         let released = input.release_all();
-        INPUT_BLOCKED.store(false, Ordering::SeqCst);
+        drop(question);
         let waiting: Result<&'static str, String> = Err(keys::WAITING_FOR_USER.into());
         assert_eq!(drive, waiting);
         assert_eq!(background, waiting);

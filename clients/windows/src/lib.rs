@@ -15,11 +15,16 @@
 //!   EVENT_TAG only in drive mode, refused while a modifier is held ([`keys`]).
 //! - user monitor: low-level keyboard and mouse hooks; Esc twice stops
 //!   everything, user input takes over ([`hooks`], `win::monitor`).
+//! - the app, `freefall-app`: owns its brain, asks for Drive consent in a
+//!   window the agent cannot answer, and keeps one Drive session open for
+//!   the brain's MCP tools, with Stop, Resume and the user's confirmations
+//!   in its own windows ([`app`], `win::ui`).
 //!
 //! Everything that decides something is OS-neutral and tested on any OS.
 //! The `win` module only calls the Windows APIs and is compiled on Windows
 //! (checked from a Mac with `make check-windows`).
 
+pub mod app;
 pub mod background;
 pub mod brain;
 pub mod frame;

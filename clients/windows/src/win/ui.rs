@@ -104,10 +104,13 @@ pub enum UiCommand {
     Confirm { confirm_id: String, approved: bool },
 }
 
-/// True while the consent window or a confirmation window is on screen.
+/// True while the consent window or a confirmation window is on screen, or
+/// while the app holds a [`PromptGuard`] for a question on its way there.
 /// The input backend posts nothing meanwhile: the agent cannot see these
-/// windows (they are left out of capture), so it must not click blind.
-pub static PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+/// windows (they are left out of capture), so it must not click blind. It
+/// is the input backend's own switch under another name, so the two never
+/// disagree; it goes up and down only through [`PromptGuard`].
+pub use super::input::INPUT_BLOCKED as PROMPT_OPEN;
 
 /// A click in a window's first half second may be aimed at what was there
 /// before the window appeared: it does nothing.
@@ -341,19 +344,23 @@ const PILL_INK: COLORREF = rgb(255, 255, 255);
 /// (before Windows 10 2004): the status line says so.
 static CAPTURE_EXPOSED: AtomicBool = AtomicBool::new(false);
 
-/// How many questions are on screen; PROMPT_OPEN follows it under the lock.
+/// How many questions are on screen or on their way there; PROMPT_OPEN
+/// follows it under the lock.
 static OPEN_PROMPTS: Mutex<usize> = Mutex::new(0);
 
 /// Keeps PROMPT_OPEN up while it lives: made before a question window can
-/// show, dropped once the window is gone.
-struct PromptGuard;
+/// show, dropped once the window is gone. The app holds one too for a
+/// question it hands to these windows, until the user's answer leaves for
+/// the session. PROMPT_OPEN goes down with the last guard.
+pub struct PromptGuard(());
 
 impl PromptGuard {
-    fn open() -> PromptGuard {
+    #[must_use = "PROMPT_OPEN goes down again when the guard is dropped"]
+    pub fn open() -> PromptGuard {
         let mut open = OPEN_PROMPTS.lock().unwrap_or_else(|e| e.into_inner());
         *open += 1;
         PROMPT_OPEN.store(true, Ordering::SeqCst);
-        PromptGuard
+        PromptGuard(())
     }
 }
 
@@ -1984,7 +1991,10 @@ mod tests {
 
     #[test]
     fn a_question_holds_prompt_open_until_the_last_one_closes() {
-        // No other test opens a question, so PROMPT_OPEN is this test's.
+        // One switch for the whole process: the tests that touch it take turns.
+        let _turn = crate::win::input::SWITCH_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let first = PromptGuard::open();
         assert!(PROMPT_OPEN.load(Ordering::SeqCst));
         let second = PromptGuard::open();
@@ -1992,6 +2002,19 @@ mod tests {
         assert!(PROMPT_OPEN.load(Ordering::SeqCst), "one question is still on screen");
         drop(second);
         assert!(!PROMPT_OPEN.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_question_on_screen_blocks_the_input_backend() {
+        let _turn = crate::win::input::SWITCH_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let blocked = &crate::win::input::INPUT_BLOCKED;
+        assert!(std::ptr::eq(&PROMPT_OPEN, blocked), "one switch, two names");
+        let question = PromptGuard::open();
+        assert!(blocked.load(Ordering::SeqCst));
+        drop(question);
+        assert!(!blocked.load(Ordering::SeqCst));
     }
 
     #[test]

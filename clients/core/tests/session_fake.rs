@@ -1423,7 +1423,10 @@ fn the_app_hears_labels_say_lines_and_errors_and_a_task_end_closes_its_questions
     for (kind, data) in [
         ("computer.label.updated", json!({"label": "Working"})),
         ("say", json!({"text": "Opening Drive"})),
-        ("error", json!({"code": "busy", "message": "busy, stop the active task first"})),
+        (
+            "error",
+            json!({"code": "busy", "message": "busy, stop the active task first"}),
+        ),
         ("error", json!({"code": "insert", "message": ""})),
     ] {
         brain.say(kind, data);
