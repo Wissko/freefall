@@ -366,8 +366,12 @@ pub fn require_on_target(
 pub const WAITING_FOR_USER: &str = "refused: waiting for the user's answer in a Freefall window";
 /// Refused: a pointer point on one of Freefall's own windows.
 pub const ON_FREEFALL_WINDOW: &str = "refused: that point is on a Freefall window";
-/// Refused: keys while one of Freefall's own windows is in front.
-pub const FREEFALL_WINDOW_IN_FRONT: &str = "refused: a Freefall window is in front";
+/// Refused: keys while one of Freefall's own windows is in front (the
+/// status window, when the user brought it there). Freefall leaves its
+/// windows out of the frames, so the agent sees another window in front and
+/// would try the same keys again: the words say what to do instead.
+pub const FREEFALL_WINDOW_IN_FRONT: &str = "refused: a Freefall window is in front, and Freefall leaves its windows \
+     out of your frames: click the window you want to type in first";
 
 /// Nothing is posted, in drive or background mode, while one of Freefall's
 /// windows waits for the user's answer (`blocked`, the app's
@@ -538,6 +542,24 @@ pub fn release_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char)
 /// down first (`Held::let_go_events`).
 pub fn let_go_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
     records_each(&held.let_go_events(), screen, layout)
+}
+
+/// What the app lets go of before it shows a question while the agent holds
+/// a mouse button (a drag): the button goes back to where it went down and
+/// up, as a stop lets it go (`Held::let_go_events`), and nothing else. Keys
+/// the agent holds stay down, so the step the user approves runs with the
+/// keys its summary names. Empty when no button is held.
+pub fn button_let_go_events(held: &Held) -> Vec<PlannedEvent> {
+    held.let_go_events()
+        .into_iter()
+        .filter(|e| matches!(e, PlannedEvent::MouseMove { .. } | PlannedEvent::MouseUp { .. }))
+        .collect()
+}
+
+/// The records for [`button_let_go_events`]. A move that cannot map (its
+/// point is off the screen now) is left out, so the buttons still go up.
+pub fn button_let_go_records(held: &Held, screen: VirtualScreen) -> Vec<Record> {
+    records_each(&button_let_go_events(held), screen, &|_| None)
 }
 
 fn records_each(events: &[PlannedEvent], screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
@@ -1613,7 +1635,60 @@ mod tests {
             "refused: waiting for the user's answer in a Freefall window"
         );
         assert_eq!(ON_FREEFALL_WINDOW, "refused: that point is on a Freefall window");
-        assert_eq!(FREEFALL_WINDOW_IN_FRONT, "refused: a Freefall window is in front");
+        // The agent cannot see the Freefall window in front (it is left out
+        // of the frames), so the refusal says what to do (CC-7).
+        assert_eq!(
+            FREEFALL_WINDOW_IN_FRONT,
+            "refused: a Freefall window is in front, and Freefall leaves its windows out of your frames: \
+             click the window you want to type in first"
+        );
+    }
+
+    #[test]
+    fn a_question_lets_go_of_a_held_button_and_keeps_the_keys() {
+        // CC-4: `hold shift`, `move 10 72`, `hold mouse`, `move 70 74`, then
+        // the brain asks. The button goes back and up; shift stays down, so
+        // an approved `press delete (held: shift)` still runs as Shift+Delete.
+        let mut held = Held::default();
+        let (down, now) = ((10.0, 72.0), (70.0, 74.0));
+        for e in [
+            PlannedEvent::KeyDown { key: "shift".into() },
+            PlannedEvent::MouseMove { x: down.0, y: down.1 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: now.0, y: now.1 },
+        ] {
+            held.apply(&e);
+        }
+        let events = button_let_go_events(&held);
+        assert_eq!(
+            events,
+            [
+                PlannedEvent::MouseMove { x: down.0, y: down.1 },
+                PlannedEvent::MouseUp { button: Button::Left }
+            ]
+        );
+        for e in &events {
+            held.apply(e);
+        }
+        assert_eq!(held.names(), ["shift"], "only the button went up");
+        assert!(button_let_go_events(&held).is_empty(), "keys alone: nothing to let go");
+        assert!(button_let_go_events(&Held::default()).is_empty());
+        held.apply(&PlannedEvent::MouseMove { x: down.0, y: down.1 });
+        held.apply(&PlannedEvent::MouseDown { button: Button::Left });
+        let records = button_let_go_records(&held, SCREEN);
+        assert_eq!(records.len(), 2, "a move and a button up, no key: {records:?}");
+        assert!(records.iter().all(|r| matches!(r, Record::Mouse { .. })), "{records:?}");
+        // The screen shrank under the press point: the button still goes up.
+        let records = button_let_go_records(&held, [0, 0, 8, 8]);
+        assert_eq!(
+            records,
+            [Record::Mouse {
+                dx: 0,
+                dy: 0,
+                data: 0,
+                flags: 0x0004
+            }]
+        );
     }
 
     #[test]
